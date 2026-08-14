@@ -81,7 +81,12 @@ class BazelWrapper(object):
         self.root_dir = root_dir
         self.env = env.copy()
 
-        self.bazel_path = f"{self.root_dir}/{_BAZEL_REL_PATH}"
+        self.bazel_path = self.env.get(
+            "KLEAF_BAZEL",
+            f"{self.root_dir}/prebuilts/bazel/aarch64-termux/bazel"
+            if os.path.exists(f"{self.root_dir}/prebuilts/bazel/aarch64-termux/bazel")
+            else f"{self.root_dir}/{_BAZEL_REL_PATH}"
+        )
 
         command_idx = None
         for idx, arg in enumerate(bazel_args):
@@ -303,7 +308,12 @@ class BazelWrapper(object):
         # final_args:
         # bazel [startup_options] [additional_startup_options] command [transformed_command_args] -- [target_patterns]
 
-        bazel_jdk_path = f"{self.root_dir}/{_BAZEL_JDK_REL_PATH}"
+        bazel_jdk_path = self.env.get(
+            "KLEAF_JDK",
+            f"{self.root_dir}/prebuilts/jdk/jdk11/aarch64-termux"
+            if os.path.exists(f"{self.root_dir}/prebuilts/jdk/jdk11/aarch64-termux")
+            else f"{self.root_dir}/{_BAZEL_JDK_REL_PATH}"
+        )
         final_args = [self.bazel_path] + self.transformed_startup_options
 
         if not self.known_startup_options.help:

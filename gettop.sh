@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/system/bin/sh
 
 # Copyright (C) 2022 The Android Open Source Project
 #
@@ -23,7 +23,7 @@
 # This is either ${ROOT_DIR}/build or ${ROOT_DIR}/build/kernel
 parent_dir=$(dirname $(readlink -f $0))
 
-if [[ $(basename ${parent_dir}) == "kernel" ]]; then
+if [ "$(basename "${parent_dir}")" = "kernel" ]; then
   echo $(dirname $(dirname ${parent_dir}))
 else
   echo $(dirname ${parent_dir})
