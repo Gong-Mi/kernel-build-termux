@@ -18,7 +18,8 @@ Target baseline: AOSP `kernel/build` `49c23544dbfb75daa8adef329cb0d01b84d2a6ab`
 ## Host packages required
 
 - `llvm-rust-system` 24.0.0git+rust1.102.0+mold3.0.0-24 (includes NDK r30-beta2):
-  https://github.com/Gong-Mi/termux-llvm-rust-mold
+  https://github.com/Gong-Mi/termux-llvm-rust-mold/releases/tag/v24.0.0git-rust1.102.0-mold3.0.0-24
+  (128 MiB split pre-release; download all `.part-*` files and run `merge-and-install.sh`)
 - `kmod` 34.2-1 (native `depmod` / `modinfo`):
   https://github.com/Gong-Mi/termux-llvm-rust-mold/releases/tag/kmod-34.2-1
 - Termux / TUR packages: `bazel8`, `openjdk-21`, `dwarves`, `rust-bindgen`, `dtc`,
