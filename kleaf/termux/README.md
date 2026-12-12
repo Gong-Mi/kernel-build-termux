@@ -9,8 +9,9 @@ Target baseline: AOSP `kernel/build` `49c23544dbfb75daa8adef329cb0d01b84d2a6ab`
   backed by `//termux_host/native:native_hermetic` instead of Linux x86 prebuilts.
 - Uses the Termux `llvm-rust-system` NDK r30 / Clang 24 / LLD 24 / rustc 1.102 toolchain
   (`--user_clang_toolchain`) and translates ACK AutoFDO flags for rustc 1.102.
-- Links Bionic host Kbuild helpers against Termux `libdw` / `libelf` headers and libraries,
-  adds the NDK `linux/in.h` include fix and `-Dbcmp=memcmp` for Kconfig host probes.
+- Links Bionic host Kbuild helpers against Termux `libdw` / `libelf` / `libssl` / `libz` headers and libraries,
+  redirects `build/kernel/build-tools/sysroot` to the NDK sysroot, generates the root `termux_host/BUILD.bazel`
+  toolchain registrations, adds the `linux/eventpoll.h` `__poll_t` bridge and `-Dbcmp=memcmp` for Kconfig host probes.
 - Uses native `depmod` / `modinfo` from the `kmod` package and `pahole` from `dwarves`.
 - Handles Bionic shell differences (`bash scripts/config`, `workspace_status_common.sh` shebang).
 

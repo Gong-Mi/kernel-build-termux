@@ -70,6 +70,7 @@ def setup_ndk_and_bazel() -> None:
             "https://github.com/Gong-Mi/termux-llvm-rust-mold/releases"
         )
     link_to(ROOT / "prebuilts/ndk-termux-r30-beta2", NDK)
+    link_to(ROOT / "build/kernel/build-tools/sysroot", NDK / "toolchains/llvm/prebuilt/linux-x86_64/sysroot")
     bazel = P / "bin/bazel-8.9.0"
     if not bazel.exists():
         bazel = P / "bin/bazel"
@@ -85,21 +86,88 @@ def setup_libs() -> None:
     inputs = {
         "include/ndk-host-first/linux/in.h": ndk_inc / "linux/in.h",
         "include/kbuild-host-elf/elf.h": elf_h,
+        "include/sorttable-only/elf.h": elf_h,
         "include/selinux-kernel-uapi/linux/capability.h": ROOT / "common/include/uapi/linux/capability.h",
         "include/selinux-kernel-uapi/linux/socket.h": ROOT / "common/include/uapi/linux/socket.h",
         "include/dwarf.h": P / "include/dwarf.h",
         "include/elfutils/libdw.h": P / "include/elfutils/libdw.h",
         "include/elfutils/libdwfl.h": P / "include/elfutils/libdwfl.h",
+        "include/gelf.h": P / "include/gelf.h",
+        "include/libelf.h": P / "include/libelf.h",
+        "include/openssl": P / "include/openssl",
+        "include/zconf.h": P / "include/zconf.h",
+        "include/zlib.h": P / "include/zlib.h",
+        "lib/libcrypto.so": P / "lib/libcrypto.so",
         "lib/libdw.so": P / "lib/libdw.so",
+        "lib/libelf.so": P / "lib/libelf.so",
+        "lib/libssl.so": P / "lib/libssl.so",
+        "lib/libz.so": P / "lib/libz.so",
     }
     base = ROOT / "termux_host/libs"
     for rel, src in inputs.items():
         link_to(base / rel, src)
+    eventpoll = base / "include/linux/eventpoll.h"
+    eventpoll.parent.mkdir(parents=True, exist_ok=True)
+    eventpoll.write_text("""/* Host-only bridge: the ACK tools/ copy of linux/types.h omits the
+ * __poll_t typedef required by the Bionic NDK's EPOLL* definitions.
+ * Keep the actual event mask values and structures in the NDK header. */
+#ifndef KLEAF_TERMUX_HOST_LINUX_EVENTPOLL_H
+#define KLEAF_TERMUX_HOST_LINUX_EVENTPOLL_H
+#include <linux/types.h>
+#if defined(__ANDROID__) && defined(_TOOLS_LINUX_TYPES_H_) && !defined(__KERNEL__)
+typedef unsigned __bitwise __poll_t;
+#endif
+#include_next <linux/eventpoll.h>
+#endif
+""")
     (base / "BUILD.bazel").write_text(
         'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
         'cc_library(name = "host_libs", srcs = glob(["lib/*.so"]), hdrs = glob(["include/**"]), '
         'includes = ["include"], visibility = ["//visibility:public"])\n'
     )
+
+
+def setup_root_package() -> None:
+    (ROOT / "termux_host/BUILD.bazel").write_text(f"""load("@rules_python//python:defs.bzl", "py_runtime")
+load("@rules_python//python:py_exec_tools_toolchain.bzl", "py_exec_tools_toolchain")
+load("@rules_python//python:py_runtime_pair.bzl", "py_runtime_pair")
+
+py_runtime(
+    name = "termux_python",
+    interpreter_path = "{P}/bin/python3",
+    stub_shebang = "#!{P}/bin/python3",
+    python_version = "PY3",
+)
+py_runtime_pair(name = "termux_pair", py3_runtime = ":termux_python")
+py_exec_tools_toolchain(name = "termux_pyexec_impl", exec_interpreter = None)
+
+toolchain(
+    name = "python_runtime",
+    exec_compatible_with = ["@platforms//cpu:aarch64"],
+    toolchain = ":termux_pair",
+    toolchain_type = "@rules_python//python:toolchain_type",
+)
+toolchain(
+    name = "python_exec",
+    exec_compatible_with = ["@platforms//cpu:aarch64"],
+    toolchain = ":termux_pyexec_impl",
+    toolchain_type = "@rules_python//python:exec_tools_toolchain_type",
+)
+toolchain(
+    name = "ndk_android_arm",
+    exec_compatible_with = ["@platforms//cpu:aarch64"],
+    target_compatible_with = ["@platforms//os:android", "@platforms//cpu:arm"],
+    toolchain = "@kleaf_clang_toolchain//:1_user_android_arm_clang_toolchain_cc_toolchain",
+    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
+)
+toolchain(
+    name = "ndk_android_arm64",
+    exec_compatible_with = ["@platforms//cpu:aarch64"],
+    target_compatible_with = ["@platforms//os:android", "@platforms//cpu:aarch64"],
+    toolchain = "@kleaf_clang_toolchain//:1_user_android_arm64_clang_toolchain_cc_toolchain",
+    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
+)
+""")
 
 
 def setup_rust_and_bindgen() -> None:
@@ -273,6 +341,7 @@ def main() -> None:
     setup_zlib_bcr()
     setup_ndk_and_bazel()
     setup_libs()
+    setup_root_package()
     setup_rust_and_bindgen()
     setup_native_tools()
     setup_py3_cmd()
