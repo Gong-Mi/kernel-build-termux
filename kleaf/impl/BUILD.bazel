@@ -17,8 +17,18 @@
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "bool_setting")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load(":kernel_platform_toolchain.bzl", "kernel_platform_toolchain")
 load(":kernel_toolchains.bzl", "kernel_toolchains")
+load(
+    ":python.bzl",
+    "python_runtime_files",
+)
+load(
+    ":transitioned_tool.bzl",
+    "prebuilt_transitioned_tool",
+)
 
 bzl_library(
     name = "impl",
@@ -28,30 +38,50 @@ bzl_library(
         "abi/abi_transitions.bzl",
         "abi/abi_update.bzl",
         "abi/base_kernel_utils.bzl",
+        "abi/dependency_graph.bzl",
         "abi/extracted_symbols.bzl",
         "abi/force_add_vmlinux_utils.bzl",
         "abi/get_src_kmi_symbol_list.bzl",
-        "abi/get_src_protected_exports_files.bzl",
         "abi/kernel_abi.bzl",
         "abi/kernel_abi_dist.bzl",
-        "abi/protected_exports.bzl",
         "abi/trim_nonlisted_kmi_utils.bzl",
         "android_filegroup.bzl",
+        "bison_wrapper.bzl",
         "btf.bzl",
         "cache_dir.bzl",
         "checkpatch.bzl",
         "common_providers.bzl",
+        "common_settings.bzl",
         "compile_commands_utils.bzl",
         "config_utils.bzl",
         "constants.bzl",
+        "ddk/copy_ddk_prebuilts.bzl",
         "ddk/ddk_conditional_filegroup.bzl",
         "ddk/ddk_config.bzl",
+        "ddk/ddk_config/create_kconfig_ext_step.bzl",
+        "ddk/ddk_config/create_merge_dot_config_step.bzl",
+        "ddk/ddk_config/create_oldconfig_step.bzl",
+        "ddk/ddk_config/ddk_config_info_subrule.bzl",
+        "ddk/ddk_config/ddk_config_main_action_subrule.bzl",
+        "ddk/ddk_config/ddk_config_restore_out_dir_step.bzl",
+        "ddk/ddk_config/ddk_config_script_subrule.bzl",
         "ddk/ddk_headers.bzl",
+        "ddk/ddk_headers_archive.bzl",
+        "ddk/ddk_library.bzl",
         "ddk/ddk_module.bzl",
+        "ddk/ddk_module_config.bzl",
+        "ddk/ddk_prebuilt_module.bzl",
+        "ddk/ddk_prebuilt_object.bzl",
         "ddk/ddk_submodule.bzl",
         "ddk/ddk_uapi_headers.bzl",
         "ddk/makefiles.bzl",
         "debug.bzl",
+        "declare_host_tools.bzl",
+        "declare_kernel_prebuilts.bzl",
+        "declare_toolchain_constants.bzl",
+        "default_host_tools.scl",
+        "diff.bzl",
+        "empty_binary.bzl",
         "file.bzl",
         "file_selector.bzl",
         "gcov_utils.bzl",
@@ -62,7 +92,11 @@ bzl_library(
         "image/image_utils.bzl",
         "image/initramfs.bzl",
         "image/kernel_images.bzl",
+        "image/kernel_images_replace.bzl",
+        "image/or_file.bzl",
+        "image/super_image.bzl",
         "image/system_dlkm_image.bzl",
+        "image/vendor_boot_image.bzl",
         "image/vendor_dlkm_image.bzl",
         "kernel_build.bzl",
         "kernel_build_config.bzl",
@@ -72,28 +106,43 @@ bzl_library(
         "kernel_dtstree.bzl",
         "kernel_env.bzl",
         "kernel_filegroup.bzl",
+        "kernel_filegroup_declaration.bzl",
         "kernel_headers.bzl",
         "kernel_kythe.bzl",
         "kernel_module.bzl",
         "kernel_module_group.bzl",
         "kernel_modules_install.bzl",
         "kernel_platform_toolchain.bzl",
+        "kernel_prebuilt_repo.bzl",
+        "kernel_prebuilt_utils.bzl",
         "kernel_sbom.bzl",
         "kernel_toolchains.bzl",
+        "kernel_toolchains_utils.bzl",
         "kernel_uapi_headers.bzl",
         "kernel_uapi_headers_cc_library.bzl",
         "kernel_unstripped_modules_archive.bzl",
         "kgdb.bzl",
         "kmi_symbol_list.bzl",
+        "local_repository.bzl",
         "merge_kzip.bzl",
+        "merge_module_symvers.bzl",
         "merged_kernel_uapi_headers.bzl",
+        "modinfo_summary.bzl",
         "modules_prepare.bzl",
+        "native_binary_with_arg.bzl",
         "out_headers_allowlist_archive.bzl",
+        "phony_defconfig.bzl",
+        "platform_transition.bzl",
+        "python.bzl",
         "raw_kmi_symbol_list.bzl",
+        "rustavailable.bzl",
         "scripts_config_arg_builder.bzl",
+        "set_kernel_dir.bzl",
         "srcs_aspect.bzl",
         "stamp.bzl",
         "status.bzl",
+        "swig_wrapper.bzl",
+        "transitioned_tool.bzl",
         "utils.bzl",
     ],
     visibility = ["//build/kernel/kleaf:__subpackages__"],
@@ -101,6 +150,7 @@ bzl_library(
         ":hermetic_tools_deps",
         "//build/kernel/kleaf:directory_with_structure_def",
         "//build/kernel/kleaf:update_source_file_def",
+        "//build/kernel/kleaf/impl/testing:bzl_definitions",
         "@bazel_skylib//lib:collections",
         "@bazel_skylib//lib:paths",
         "@bazel_skylib//lib:sets",
@@ -118,7 +168,7 @@ bzl_library(
     ],
     visibility = ["//build/kernel/kleaf:__subpackages__"],
     deps = [
-        "//build/bazel_common_rules/exec",
+        "//build/kernel/kleaf/impl/exec",
     ],
 )
 
@@ -154,12 +204,13 @@ bool_flag(
     visibility = ["//visibility:public"],
 )
 
+# If true, GKI runtime module protection is disabled.
 config_setting(
     name = "force_disable_trim_is_true",
     flag_values = {
         ":force_disable_trim": "1",
     },
-    # All kernel_* from different packages can see this
+    # All kernel_* from different packages can see this.
     visibility = ["//visibility:public"],
 )
 
@@ -197,32 +248,122 @@ config_setting(
     visibility = ["//visibility:public"],
 )
 
+# The --lto flag is set to either default or none.
 selects.config_setting_group(
-    name = "lto_is_set_to_default_and_kasan_is_true",
-    match_all = [
+    name = "lto_is_set_to_default_or_none",
+    match_any = [
         ":lto_is_set_to_default",
-        "//build/kernel/kleaf:kasan_is_true",
+        ":lto_is_set_to_none",
     ],
     # All kernel_* from different packages can see this
     visibility = ["//visibility:public"],
 )
 
+# LTO should be none due to other flags. One of the following:
+# * --debug
+# * --kasan
+# * --kasan_sw_tags
+# * --kasan_generic
+# * --kcsan
 selects.config_setting_group(
-    name = "lto_is_set_to_default_and_kcsan_is_true",
+    name = "lto_should_be_none",
+    match_any = [
+        ":debug_is_set_to_true",
+        ":kasan_any_mode_is_set_to_true",
+        ":kasan_sw_tags_is_set_to_true",
+        ":kasan_generic_is_set_to_true",
+        ":kcsan_is_set_to_true",
+    ],
+)
+
+# --lto=default, but it should be none due to other flags. One of the following:
+# * --lto=default --debug
+# * --lto=default --kasan
+# * --lto=default --kasan_sw_tags
+# * --lto=default --kasan_generic
+# * --lto=default --kcsan
+selects.config_setting_group(
+    name = "lto_is_set_to_default_but_lto_should_be_none",
     match_all = [
         ":lto_is_set_to_default",
-        "//build/kernel/kleaf:kcsan_is_true",
+        ":lto_should_be_none",
     ],
     # All kernel_* from different packages can see this
     visibility = ["//visibility:public"],
 )
 
-# If true, //build/kernel:hermetic-tools and other hermetic_tools
-# targets no longer emits HermeticToolsInfo.
-bool_flag(
-    name = "incompatible_disable_hermetic_tools_info",
+# --kasan
+config_setting(
+    name = "kasan_any_mode_is_set_to_true",
+    flag_values = {"//build/kernel/kleaf:kasan": "1"},
+    visibility = ["//visibility:public"],
+)
+
+# --kasan_sw_tags
+config_setting(
+    name = "kasan_sw_tags_is_set_to_true",
+    flag_values = {"//build/kernel/kleaf:kasan_sw_tags": "1"},
+    visibility = ["//visibility:public"],
+)
+
+# --kasan_generic
+config_setting(
+    name = "kasan_generic_is_set_to_true",
+    flag_values = {"//build/kernel/kleaf:kasan_generic": "1"},
+    visibility = ["//visibility:public"],
+)
+
+# --kcsan
+config_setting(
+    name = "kcsan_is_set_to_true",
+    flag_values = {"//build/kernel/kleaf:kcsan": "1"},
+    visibility = ["//visibility:public"],
+)
+
+# --debug
+config_setting(
+    name = "debug_is_set_to_true",
+    flag_values = {"//build/kernel/kleaf:debug": "1"},
+    # All kernel_* from different packages can see this
+    visibility = ["//visibility:public"],
+)
+
+# If true, fail_action() does not fail to build, but write failure
+# message to its default output file.
+bool_setting(
+    name = "fail_action_write_to_file",
     build_setting_default = False,
-    visibility = ["//build/kernel:__pkg__"],
+    visibility = ["//build/kernel/kleaf:__pkg__"],
+)
+
+config_setting(
+    name = "gcov_flag_is_true",
+    flag_values = {"//build/kernel/kleaf:gcov": "1"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "gcov_flag_is_false",
+    flag_values = {"//build/kernel/kleaf:gcov": "0"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "gcov_mode_flag_is_default",
+    flag_values = {"//build/kernel/kleaf:gcov_mode": "default"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "gcov_mode_flag_is_enabled",
+    flag_values = {"//build/kernel/kleaf:gcov_mode": "enabled"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "gcov_mode_flag_is_profile_all",
+    flag_values = {"//build/kernel/kleaf:gcov_mode": "profile_all"},
+    visibility = ["//visibility:public"],
 )
 
 py_binary(
@@ -232,6 +373,31 @@ py_binary(
     deps = [
         "@io_abseil_py//absl/flags:argparse_flags",
     ],
+)
+
+py_binary(
+    name = "ddk/gen_ddk_headers_archive_build_file",
+    srcs = ["ddk/gen_ddk_headers_archive_build_file.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@io_abseil_py//absl/flags:argparse_flags",
+    ],
+)
+
+py_library(
+    name = "parse_config",
+    srcs = [
+        "parse_config.py",
+    ],
+    imports = ["."],
+    visibility = ["//build/kernel/kleaf:__subpackages__"],
+)
+
+py_binary(
+    name = "check_config",
+    srcs = ["check_config.py"],
+    visibility = ["//visibility:public"],
+    deps = [":parse_config"],
 )
 
 py_binary(
@@ -282,13 +448,43 @@ py_binary(
     ],
 )
 
+py_binary(
+    name = "image/kernel_images_replace",
+    srcs = ["image/kernel_images_replace.py"],
+    visibility = ["//visibility:public"],
+)
+
 py_test(
     name = "get_kmi_string_test",
     timeout = "short",
     srcs = ["get_kmi_string_test.py"],
+    imports = ["."],
     main = "get_kmi_string_test.py",
     deps = [
         ":get_kmi_string",
+        "@io_abseil_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
+    name = "check_config_test",
+    timeout = "short",
+    srcs = ["check_config_test.py"],
+    imports = ["."],
+    main = "check_config_test.py",
+    deps = [
+        ":check_config",
+        "@io_abseil_py//absl/testing:absltest",
+    ],
+)
+
+# Test that visibility() is set.
+py_test(
+    name = "visibility_test",
+    timeout = "short",
+    srcs = ["visibility_test.py"],
+    data = glob(["**/*.bzl"]),
+    deps = [
         "@io_abseil_py//absl/testing:absltest",
     ],
 )
@@ -305,33 +501,66 @@ sh_binary(
     visibility = ["//visibility:public"],
 )
 
+py_library(
+    name = "default_host_tools",
+    srcs = ["default_host_tools.py"],
+    visibility = ["//build/kernel/kleaf:__pkg__"],
+)
+
 kernel_platform_toolchain(
     name = "kernel_toolchain_target",
 )
 
 kernel_platform_toolchain(
     name = "kernel_toolchain_exec",
-    deps = [
-        "//prebuilts/kernel-build-tools:linux_x86_imported_libs",
-    ],
+    # Bionic host tools link to the real Termux ELF/crypto libraries, not x86 sysroots.
+    visibility = ["//build/kernel/kleaf/tests:__subpackages__"],
+    deps = ["//termux_host/libs:host_libs"],
+)
+
+# The Rust toolchain itself is built against glibc. We need flags to build artifacts that
+# is linked to by the Rust toolchain itself, e.g. proc_macros.
+# Note this doesn't respect kernel_build.toolchain_version, which is deprecated (b/312744109),
+# so it is okay to ignore it.
+kernel_platform_toolchain(
+    name = "kernel_toolchain_exec_glibc",
+    override_platform = ":host_glibc",
+    visibility = ["//visibility:private"],
 )
 
 kernel_toolchains(
     name = "kernel_toolchains",
+    # rustc is Bionic too; proc-macros must target its actual host ABI.
+    exec_glibc_toolchain = ":kernel_toolchain_exec",
     exec_toolchain = ":kernel_toolchain_exec",
     target_toolchain = "kernel_toolchain_target",
     # All kernel_* from different packages can see this
     visibility = ["//visibility:public"],
 )
 
-# Local build platforms
-platform(
-    name = "linux_x86_64",
-    constraint_values = [
-        "@platforms//os:linux",
-        "@platforms//cpu:x86_64",
-    ],
+# Exposed for kernel_build()/kernel_filegroup(). Do not use it for other purposes; it is an
+# implementation detail and it may be deleted without notice.
+alias(
+    name = "musl",
+    actual = "//build/kernel/kleaf/platforms/libc:musl",
+    # All kernel_* from different packages can see this
+    visibility = ["//visibility:public"],
 )
+
+# Local build platforms
+
+## host constraints + glibc
+## Note that this does not respect --host_platform and kernel_build.toolchain_version.
+platform(
+    name = "host_glibc",
+    constraint_values = [
+        "//build/kernel/kleaf/platforms/libc:glibc",
+    ],
+    parents = ["@platforms//host"],
+    visibility = ["//visibility:private"],
+)
+
+# LINT.IfChange(platforms)
 
 # 32-bit
 platform(
@@ -347,6 +576,9 @@ platform(
     constraint_values = [
         "@platforms//os:android",
         "@platforms//cpu:arm64",
+    ],
+    visibility = [
+        "//build/kernel/kleaf/tests:__subpackages__",
     ],
 )
 
@@ -371,5 +603,35 @@ platform(
     constraint_values = [
         "@platforms//os:android",
         "@platforms//cpu:x86_64",
+    ],
+)
+
+# LINT.ThenChange(/kleaf/platforms/config_settings/BUILD.bazel)
+
+python_runtime_files(
+    name = "python_runtime_files",
+    visibility = ["//build/kernel:__pkg__"],
+)
+
+prebuilt_transitioned_tool(
+    name = "stg",
+    src = "//prebuilts/kernel-build-tools:stg",
+    # All kernel_abi() can see this
+    visibility = ["//visibility:public"],
+)
+
+prebuilt_transitioned_tool(
+    name = "stgdiff",
+    src = "//prebuilts/kernel-build-tools:stgdiff",
+    # All kernel_abi() can see this
+    visibility = ["//visibility:public"],
+)
+
+exports_files(
+    [
+        "arg_wrapper.cpp",
+    ],
+    visibility = [
+        "//build/kernel:__subpackages__",
     ],
 )

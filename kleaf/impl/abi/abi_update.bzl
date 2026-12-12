@@ -14,6 +14,7 @@
 
 """When `bazel run`, updates an ABI definition."""
 
+load("@bazel_skylib//lib:paths.bzl", "paths")
 load(":hermetic_toolchain.bzl", "hermetic_toolchain")
 
 visibility("//build/kernel/kleaf/...")
@@ -22,37 +23,31 @@ def _abi_update_impl(ctx):
     hermetic_tools = hermetic_toolchain.get(ctx)
 
     script = """
-        # run_additional_setup keeps the original PATH to host tools at the
-        # end of PATH. This is intentionally not hermetic and uses git
-        # from the host machine.
-        {semi_hermetic_setup}
-
-        # nodiff_update is self-contained and hermetic.
+        {hermetic_setup}
         {nodiff_update}
 
-        # Use the semi-hermetic environment to execute git commands
-        # Create git commit if requested
         if [[ $1 == "--commit" ]]; then
-            real_abi_def="$(realpath {abi_definition})"
-            git -C $(dirname ${{real_abi_def}}) add $(basename ${{real_abi_def}})
-            git -C $(dirname ${{real_abi_def}}) commit -F $(realpath {git_message})
+            echo "WARNING: --commit is deprecated. Please add {abi_definition} and commit manually." >&2
+            echo "  You may use --print_git_commands to print sample git commands to run." >&2
         fi
 
-        # Re-instate a hermetic environment
-        {hermetic_setup}
-        {diff}
-        if [[ $1 == "--commit" ]]; then
-            echo
-            echo "INFO: git commit created. Execute the following to edit the commit message:"
-            echo "        git -C $(dirname $(rootpath {abi_definition})) commit --amend"
+        if [[ $1 == "--commit" ]] || [[ $1 == "--print_git_commands" ]]; then
+            echo "  git -C ${{BUILD_WORKSPACE_DIRECTORY}}/{abi_definition_dir} commit \\\\"
+            echo "    -F ${{BUILD_WORKSPACE_DIRECTORY}}/{git_message} \\\\"
+            echo "    --signoff --edit -- {abi_definition_name}"
         fi
+
+        {diff}
     """.format(
-        hermetic_setup = hermetic_tools.run_setup,
-        semi_hermetic_setup = hermetic_tools.run_additional_setup,
+        hermetic_setup = hermetic_tools.setup,
         nodiff_update = ctx.executable.nodiff_update.short_path,
         abi_definition = ctx.file.abi_definition_stg.short_path,
-        git_message = ctx.file.git_message.short_path,
         diff = ctx.executable.diff.short_path,
+        # Use .path because these are displayed to the user relative
+        # to BUILD_WORKSPACE_DIRECTORY
+        abi_definition_dir = paths.dirname(ctx.file.abi_definition_stg.path),
+        abi_definition_name = paths.basename(ctx.file.abi_definition_stg.path),
+        git_message = ctx.file.git_message.path,
     )
 
     executable = ctx.actions.declare_file("{}.sh".format(ctx.attr.name))
@@ -73,6 +68,7 @@ def _abi_update_impl(ctx):
         runfiles = runfiles,
     )
 
+# Sync with kleaf/bazel.py
 abi_update = rule(
     implementation = _abi_update_impl,
     attrs = {
@@ -99,6 +95,58 @@ abi_update = rule(
             # ABI definition abi_dump from kernel_build is built against the
             # target platform.
             cfg = "target",
+        ),
+    },
+    toolchains = [hermetic_toolchain.type],
+    executable = True,
+)
+
+STGDIFF_CHANGE_CODE = 4
+
+def _multi_abi_update_impl(ctx):
+    hermetic_tools = hermetic_toolchain.get(ctx)
+
+    # When there are ABI differences, the update returns a non-zero
+    #   code, so we need to make sure to run all updates.
+    script = hermetic_tools.setup + """
+        (
+        set +e
+    """
+
+    runfiles = ctx.runfiles(transitive_files = hermetic_tools.deps)
+    transitive_runfiles = []
+    for target in ctx.attr.targets:
+        script += """
+            {update} "$@"
+            rc=$?
+            if [[ $rc -ne 0 && $rc -ne {change_code} ]]; then
+                echo "Command failed with an unexpected error: $rc" >&2
+                exit $rc
+            fi
+        """.format(
+            update = target[DefaultInfo].files_to_run.executable.short_path,
+            change_code = STGDIFF_CHANGE_CODE,
+        )
+        transitive_runfiles.append(target[DefaultInfo].default_runfiles)
+
+    script += """
+        set -e
+        )
+    """
+    executable = ctx.actions.declare_file("{}.sh".format(ctx.attr.name))
+    ctx.actions.write(executable, script, is_executable = True)
+
+    return DefaultInfo(
+        files = depset([executable]),
+        executable = executable,
+        runfiles = runfiles.merge_all(transitive_runfiles),
+    )
+
+multi_abi_update = rule(
+    implementation = _multi_abi_update_impl,
+    attrs = {
+        "targets": attr.label_list(
+            doc = """A list of abi_update targets (e.g. [":kernel_aarch64_abi_update"])""",
         ),
     },
     toolchains = [hermetic_toolchain.type],

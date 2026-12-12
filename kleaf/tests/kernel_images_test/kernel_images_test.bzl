@@ -17,8 +17,8 @@
 """
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
-load("//build/kernel/kleaf/impl:image/kernel_images.bzl", "kernel_images")
 load("//build/kernel/kleaf:kernel.bzl", "kernel_build", "kernel_modules_install")
+load("//build/kernel/kleaf/impl:image/kernel_images.bzl", "kernel_images")
 load("//build/kernel/kleaf/tests:test_utils.bzl", "test_utils")
 
 # Check effect of ramdisk_options -- compress format and arguments.
@@ -106,7 +106,6 @@ def initramfs_test(name):
     # Test setup
     kernel_build(
         name = name + "build",
-        build_config = "build.config.fake",
         outs = [
             # This is a requirement (for more, see initramfs.bzl).
             "System.map",
@@ -213,6 +212,7 @@ def initramfs_test(name):
         kernel_modules_install = name + "modules_install",
         build_initramfs = True,
         kernel_build = name + "build",
+        unpack_ramdisk = False,
         avb_sign_boot_img = True,
         avb_boot_partition_size = 512,
         avb_boot_key = "//tools/mkbootimg:gki/testdata/testkey_rsa4096.pem",
@@ -224,6 +224,7 @@ def initramfs_test(name):
         name = name + "sign_avb_image_test",
         target_under_test = name + "sign_avb_image_boot_images",
         expected_env_values = [
+            "SKIP_UNPACKING_RAMDISK=1",
             "AVB_SIGN_BOOT_IMG=1",
             "AVB_BOOT_PARTITION_SIZE=512",
             "AVB_BOOT_KEY=",

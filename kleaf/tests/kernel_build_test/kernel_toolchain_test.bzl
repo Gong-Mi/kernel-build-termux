@@ -14,154 +14,90 @@
 
 """Tests kernel_build.toolchain_version."""
 
+load("@bazel_skylib//lib:unittest.bzl", "analysistest")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
-load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
+load("@kernel_toolchain_info//:dict.bzl", "CLANG_VERSION")
 load(
     "//build/kernel/kleaf/impl:constants.bzl",
     "MODULES_STAGING_ARCHIVE",
+    "UNSTRIPPED_MODULES_ARCHIVE",
 )
 load("//build/kernel/kleaf/impl:kernel_build.bzl", "kernel_build")
 load("//build/kernel/kleaf/impl:kernel_filegroup.bzl", "kernel_filegroup")
-load("//build/kernel/kleaf/tests:failure_test.bzl", "failure_test")
-load("//build/kernel/kleaf/tests:test_utils.bzl", "test_utils")
-load("//prebuilts/clang/host/linux-x86/kleaf:versions.bzl", _CLANG_VERSIONS = "VERSIONS")
 
-def _kernel_toolchain_pass_analysis_test_impl(ctx):
+def _pass_analysis_test_impl(ctx):
     env = analysistest.begin(ctx)
-
-    if ctx.files.toolchain_version_file:
-        check_action = test_utils.find_action(env, "KernelBuildCheckToolchain")
-        asserts.true(
-            env,
-            ctx.files.toolchain_version_file[0] in check_action.inputs.to_list(),
-            "{}: {} not in inputs of KernelBuildCheckToolchain".format(
-                analysistest.target_under_test(env).label,
-                ctx.files.toolchain_version_file[0],
-            ),
-        )
-
     return analysistest.end(env)
 
-_kernel_toolchain_pass_analysis_test = analysistest.make(
-    impl = _kernel_toolchain_pass_analysis_test_impl,
-    attrs = {
-        "toolchain_version_file": attr.label(
-            doc = """If set, also check that there is a `KernelBuildCheckToolchain` action
-                     that checks against the given label.""",
-        ),
-    },
+_pass_analysis_test = analysistest.make(
+    impl = _pass_analysis_test_impl,
+    doc = "Test that `target_under_test` passes analysis phase.",
 )
 
 def kernel_toolchain_test(name):
-    """Tests kernel_build.toolchain_version.
+    """Tests that building against kernel_filegroup does not fail toolchain version checks.
 
     Args:
         name: name of the test suite
     """
 
-    for clang_version in _CLANG_VERSIONS:
-        kernel_build(
-            name = name + "_kernel_" + clang_version,
-            toolchain_version = clang_version,
-            build_config = "build.config.fake",
-            outs = [],
-            tags = ["manual"],
-        )
+    filegroup_name = name + "_filegroup"
 
-        filegroup_name = name + "_filegroup_" + clang_version
+    write_file(
+        name = filegroup_name + "_staging_archive",
+        out = filegroup_name + "_staging_archive/" + MODULES_STAGING_ARCHIVE,
+    )
+    write_file(
+        name = filegroup_name + "_unstripped_modules",
+        out = filegroup_name + "_unstripped_modules/" + UNSTRIPPED_MODULES_ARCHIVE,
+    )
 
-        write_file(
-            name = filegroup_name + "_staging_archive",
-            out = filegroup_name + "_staging_archive/" + MODULES_STAGING_ARCHIVE,
-        )
-        write_file(
-            name = filegroup_name + "_unstripped_modules",
-            out = filegroup_name + "_unstripped_modules/unstripped_modules.tar.gz",
-        )
+    write_file(
+        name = filegroup_name + "_gki_info",
+        out = filegroup_name + "_gki_info/gki-info.txt",
+        content = [
+            "KERNEL_RELEASE=99.98.97",
+            "",
+        ],
+    )
 
-        write_file(
-            name = filegroup_name + "_module_outs_file",
-            out = filegroup_name + "_module_outs_file/my_modules",
-        )
+    native.platform(
+        name = filegroup_name + "_target_platform",
+        constraint_values = [
+            "@platforms//os:android",
+            "@platforms//cpu:arm64",
+        ],
+    )
 
-        write_file(
-            name = filegroup_name + "_gki_info",
-            out = filegroup_name + "_gki_info/gki-info.txt",
-            content = [
-                "KERNEL_RELEASE=99.98.97",
-                "",
-            ],
-        )
+    native.platform(
+        name = filegroup_name + "_exec_platform",
+        constraint_values = [
+            "@platforms//os:linux",
+            "@platforms//cpu:x86_64",
+        ],
+    )
 
-        write_file(
-            name = filegroup_name + "_toolchain_version",
-            out = filegroup_name + "/toolchain_version",
-            content = [clang_version],
-        )
+    kernel_filegroup(
+        name = filegroup_name,
+        deps = [
+            filegroup_name + "_unstripped_modules",
+            filegroup_name + "_staging_archive",
+        ],
+        gki_artifacts = filegroup_name + "_gki_info",
+        target_platform = filegroup_name + "_target_platform",
+        exec_platform = filegroup_name + "_exec_platform",
+        expected_toolchain_version = CLANG_VERSION,
+        tags = ["manual"],
+    )
 
-        kernel_filegroup(
-            name = filegroup_name,
-            deps = [
-                filegroup_name + "_toolchain_version",
-                filegroup_name + "_unstripped_modules",
-                filegroup_name + "_staging_archive",
-            ],
-            module_outs_file = filegroup_name + "_module_outs_file",
-            gki_artifacts = filegroup_name + "_gki_info",
-            tags = ["manual"],
-        )
+    kernel_build(
+        name = name + "_device_kernel",
+        base_kernel = filegroup_name,
+        outs = [],
+        tags = ["manual"],
+    )
 
-    tests = []
-
-    for base_kernel_type in ("kernel", "filegroup"):
-        for base_toolchain in _CLANG_VERSIONS:
-            for device_toolchain in _CLANG_VERSIONS:
-                test_name = "{name}_{device_toolchain}_against_{base_kernel_type}_{base_toolchain}_test".format(
-                    name = name,
-                    device_toolchain = device_toolchain,
-                    base_kernel_type = base_kernel_type,
-                    base_toolchain = base_toolchain,
-                )
-                base_kernel = "{name}_{base_kernel_type}_{base_toolchain}".format(
-                    name = name,
-                    base_kernel_type = base_kernel_type,
-                    base_toolchain = base_toolchain,
-                )
-
-                kernel_build(
-                    name = test_name + "_device_kernel",
-                    base_kernel = base_kernel,
-                    toolchain_version = device_toolchain,
-                    build_config = "build.config.fake",
-                    outs = [],
-                    tags = ["manual"],
-                )
-
-                if base_kernel_type == "filegroup":
-                    # When base_kernel is a kernel_filegroup, the check is deferred to
-                    # execution phase, so analysis phase always passes.
-                    # Check that there's an action in the execution phase to check toolchain
-                    # version.
-                    _kernel_toolchain_pass_analysis_test(
-                        name = test_name,
-                        target_under_test = test_name + "_device_kernel",
-                        toolchain_version_file = base_kernel + "_toolchain_version",
-                    )
-                elif base_toolchain == device_toolchain:
-                    _kernel_toolchain_pass_analysis_test(
-                        name = test_name,
-                        target_under_test = test_name + "_device_kernel",
-                    )
-                else:
-                    failure_test(
-                        name = test_name,
-                        target_under_test = test_name + "_device_kernel",
-                        error_message_substrs = ["They must use the same `toolchain_version`."],
-                    )
-
-                tests.append(test_name)
-
-    native.test_suite(
+    _pass_analysis_test(
         name = name,
-        tests = tests,
+        target_under_test = name + "_device_kernel",
     )

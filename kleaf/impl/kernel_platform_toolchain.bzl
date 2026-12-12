@@ -22,10 +22,23 @@ load(
 )
 load("@bazel_tools//tools/cpp:toolchain_utils.bzl", "find_cpp_toolchain", "use_cpp_toolchain")
 load(":common_providers.bzl", "KernelPlatformToolchainInfo")
+load(":debug.bzl", "debug")
 
 visibility("//build/kernel/kleaf/...")
 
+def _kernel_platform_toolchain_transition_impl(_settings, attrs):
+    if attrs.override_platform:
+        return {"//command_line_option:platforms": str(attrs.override_platform)}
+    return {}
+
+_kernel_platform_toolchain_transition = transition(
+    implementation = _kernel_platform_toolchain_transition_impl,
+    inputs = [],
+    outputs = ["//command_line_option:platforms"],
+)
+
 def _kernel_platform_toolchain_impl(ctx):
+    should_print_platforms = debug.print_platforms(ctx)
     cc_info = cc_common.merge_cc_infos(
         cc_infos = [src[CcInfo] for src in ctx.attr.deps],
     )
@@ -39,13 +52,18 @@ def _kernel_platform_toolchain_impl(ctx):
     feature_configuration = cc_common.configure_features(
         ctx = ctx,
         cc_toolchain = cc_toolchain,
-        requested_features = ctx.features,
+        requested_features = ctx.features + [
+            "kleaf-lld-compiler-rt",
+        ],
         unsupported_features = [
             # -no-canonical-prefixes is added to work around
             # https://github.com/bazelbuild/bazel/issues/4605
             # "cxx_builtin_include_directory doesn't work with non-absolute path"
             # Disable it.
             "kleaf-no-canonical-prefixes",
+            # Disable flags for C++. These only applies to cc_* rules with
+            # C++ code.
+            "kleaf-host-cc",
         ],
     )
     compile_variables = cc_common.create_compile_variables(
@@ -87,6 +105,15 @@ def _kernel_platform_toolchain_impl(ctx):
         variables = link_variables,
     )
 
+    # See kernel_toolchains.bzl on how RUNPATH_EXECROOT is interpreted.
+    # Because Bazel isolates each .so in its own directory, $ORIGIN in these .so files no longer
+    # works. So we have to rely on the source tree directly, instead of the generated
+    # library_search_directories.
+    ldexpr = "' '".join([
+        '"-Wl,-rpath,${{RUNPATH_EXECROOT}}/{}"'.format(runpath.path)
+        for runpath in ctx.files.runpaths
+    ])
+
     all_files = depset(transitive = [
         depset(cc_info.compilation_context.direct_headers),
         cc_info.compilation_context.headers,
@@ -102,23 +129,49 @@ def _kernel_platform_toolchain_impl(ctx):
     )
     bin_path = paths.dirname(compiler_executable)
 
+    if should_print_platforms:
+        # buildifier: disable=print
+        print("{}: {}".format(ctx.label, cc_toolchain.toolchain_id))
+
     return KernelPlatformToolchainInfo(
         compiler_version = cc_toolchain.compiler,
         toolchain_id = cc_toolchain.toolchain_id,
         all_files = all_files,
         cflags = compile_command_line,
         ldflags = link_command_line,
+        ldexpr = ldexpr,
         bin_path = bin_path,
+        runpaths = [runpath.path for runpath in ctx.files.runpaths],
+        sysroot = cc_toolchain.sysroot,
+        libc = _get_libc(ctx),
     )
+
+def _get_libc(ctx):
+    if ctx.target_platform_has_constraint(ctx.attr._bionic[platform_common.ConstraintValueInfo]):
+        return "bionic"
+    if ctx.target_platform_has_constraint(ctx.attr._glibc[platform_common.ConstraintValueInfo]):
+        return "glibc"
+    if ctx.target_platform_has_constraint(ctx.attr._musl[platform_common.ConstraintValueInfo]):
+        return "musl"
+    fail("{}: Cannot determine platform.".format(ctx.label))
 
 kernel_platform_toolchain = rule(
     doc = """Helper to resolve toolchain for a single platform.""",
     implementation = _kernel_platform_toolchain_impl,
     attrs = {
         "deps": attr.label_list(providers = [CcInfo]),
+        "runpaths": attr.label_list(allow_files = True),
+        "_bionic": attr.label(default = "//build/kernel/kleaf/platforms/libc:bionic"),
+        "_musl": attr.label(default = "//build/kernel/kleaf/platforms/libc:musl"),
+        "_glibc": attr.label(default = "//build/kernel/kleaf/platforms/libc:glibc"),
         # For using mandatory = False
         "_cc_toolchain": attr.label(default = "@bazel_tools//tools/cpp:optional_current_cc_toolchain"),
+        "override_platform": attr.label(
+            doc = "If set, force this target to use the given platform.",
+        ),
     },
     toolchains = use_cpp_toolchain(mandatory = False),
     fragments = ["cpp"],
+    subrules = [debug.print_platforms],
+    cfg = _kernel_platform_toolchain_transition,
 )

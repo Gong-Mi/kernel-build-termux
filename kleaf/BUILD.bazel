@@ -14,43 +14,47 @@
 
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@bazel_skylib//lib:selects.bzl", "selects")
-load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
-load("//build/bazel_common_rules/docs:docs.bzl", "docs")
-load("//build/kernel/kleaf/tests:empty_test.bzl", "empty_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("//build/kernel/kleaf/impl:common_settings.bzl", "bool_flag", "string_flag")
 load("//build/kernel/kleaf/impl:ddk/gen_ddk_headers.bzl", "gen_ddk_headers")
+load("//build/kernel/kleaf/impl:phony_defconfig.bzl", "phony_defconfig")
+load("//build/kernel/kleaf/tests:empty_test.bzl", "empty_test")
 load(":constants.bzl", "LTO_VALUES")
 load(":print_flags.bzl", "print_flags")
 
 # Build flags
 
-# LTO setting. Values can be one of default, none, fast, thin, full
+# LTO setting. Values can be one of default, none, thin, full
 string_flag(
     name = "lto",
     build_setting_default = "default",
+    deprecated_values = ["fast"],
     values = LTO_VALUES,
     visibility = ["//visibility:public"],
+    warn_message = "Use --lto=none instead of --lto=fast.",
 )
 
 # The final LTO setting is "default" (use defconfig value).
-# If --lto=default, and none of --kasan/--kcsan, LTO is default
+# If --lto=default, and none of --kasan/--kcsan/--kasan_sw_tags/--kasan_generic/--debug, LTO is default
 selects.config_setting_group(
     name = "lto_is_default",
     match_all = [
         "//build/kernel/kleaf/impl:lto_is_set_to_default",
         ":kasan_is_false",
         ":kcsan_is_false",
+        ":debug_is_false",
     ],
     visibility = ["//visibility:public"],
 )
 
 # The final LTO setting is "none".
-# If --lto=none, or if --kasan/--kcsan, LTO should be set to none.
+# If --lto=none, or if --lto=default AND --kasan/--kcsan/--kasan_sw_tags/--kasan_generic/--debug, LTO should be set to none.
 selects.config_setting_group(
     name = "lto_is_none",
     match_any = [
         "//build/kernel/kleaf/impl:lto_is_set_to_none",
-        "//build/kernel/kleaf/impl:lto_is_set_to_default_and_kasan_is_true",
-        "//build/kernel/kleaf/impl:lto_is_set_to_default_and_kcsan_is_true",
+        "//build/kernel/kleaf/impl:lto_is_set_to_default_but_lto_should_be_none",
     ],
     visibility = ["//visibility:public"],
 )
@@ -84,6 +88,7 @@ bool_flag(
     name = "set_ext_modules",
     build_setting_default = True,
     visibility = ["//visibility:public"],
+    warn_message = "--noset_ext_modules will no longer be supported.",
 )
 
 string_flag(
@@ -100,7 +105,7 @@ bool_flag(
     visibility = ["//visibility:public"],
 )
 
-# If true, enable kasan.
+# If true, enable kasan (any mode).
 # This assumes --lto=none, but :print_flags only shows
 # values from the command line.
 bool_flag(
@@ -109,14 +114,23 @@ bool_flag(
     visibility = ["//visibility:public"],
 )
 
-config_setting(
-    name = "kasan_generic_is_true",
-    flag_values = {":kasan": "1"},
+# KASAN (any mode) is enabled in the final build.
+# One of the following:
+# --kasan --lto=default
+# --kasan --lto=none
+selects.config_setting_group(
+    name = "kasan_any_mode_is_true",
+    match_all = [
+        "//build/kernel/kleaf/impl:lto_is_set_to_default_or_none",
+        "//build/kernel/kleaf/impl:kasan_any_mode_is_set_to_true",
+    ],
+    # All kernel_* from different packages can see this
     visibility = ["//visibility:public"],
 )
 
+# --kasan=false
 config_setting(
-    name = "kasan_generic_is_false",
+    name = "kasan_any_mode_is_false",
     flag_values = {":kasan": "0"},
     visibility = ["//visibility:public"],
 )
@@ -130,32 +144,75 @@ bool_flag(
     visibility = ["//visibility:public"],
 )
 
-config_setting(
+# KASAN (Software Tag-based) is enabled in the final build.
+# One of the following:
+# --kasan_sw_tags --lto=default
+# --kasan_sw_tags --lto=none
+selects.config_setting_group(
     name = "kasan_sw_tags_is_true",
-    flag_values = {":kasan_sw_tags": "1"},
+    match_all = [
+        "//build/kernel/kleaf/impl:lto_is_set_to_default_or_none",
+        "//build/kernel/kleaf/impl:kasan_sw_tags_is_set_to_true",
+    ],
+    # All kernel_* from different packages can see this
     visibility = ["//visibility:public"],
 )
 
+# --kasan_sw_tags=false
 config_setting(
     name = "kasan_sw_tags_is_false",
     flag_values = {":kasan_sw_tags": "0"},
     visibility = ["//visibility:public"],
 )
 
+# If true, enable kasan generic.
+# This assumes --lto=none, but :print_flags only shows
+# values from the command line.
+bool_flag(
+    name = "kasan_generic",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+# KASAN (Generic) is enabled in the final build.
+# One of the following:
+# --kasan_generic --lto=default
+# --kasan_generic --lto=none
+selects.config_setting_group(
+    name = "kasan_generic_is_true",
+    match_all = [
+        "//build/kernel/kleaf/impl:lto_is_set_to_default_or_none",
+        "//build/kernel/kleaf/impl:kasan_generic_is_set_to_true",
+    ],
+    # All kernel_* from different packages can see this
+    visibility = ["//visibility:public"],
+)
+
+# --kasan_generic=false
+config_setting(
+    name = "kasan_generic_is_false",
+    flag_values = {":kasan_generic": "0"},
+    visibility = ["//visibility:public"],
+)
+
+# Either kasan or kasan_sw_tags or kasan_generic is enabled in the final build.
 selects.config_setting_group(
     name = "kasan_is_true",
     match_any = [
-        ":kasan_generic_is_true",
+        ":kasan_any_mode_is_true",
         ":kasan_sw_tags_is_true",
+        ":kasan_generic_is_true",
     ],
     visibility = ["//visibility:public"],
 )
 
+# Neither kasan nor kasan_sw_tags nor kasan_generic is enabled in the final build
 selects.config_setting_group(
     name = "kasan_is_false",
     match_all = [
-        ":kasan_generic_is_false",
+        ":kasan_any_mode_is_false",
         ":kasan_sw_tags_is_false",
+        ":kasan_generic_is_false",
     ],
     visibility = ["//visibility:public"],
 )
@@ -169,12 +226,21 @@ bool_flag(
     visibility = ["//visibility:public"],
 )
 
-config_setting(
+# KCSAN is enabled in the final build.
+# One of the following:
+# --kcsan --lto=default
+# --kcsan --lto=none
+selects.config_setting_group(
     name = "kcsan_is_true",
-    flag_values = {":kcsan": "1"},
+    match_all = [
+        "//build/kernel/kleaf/impl:lto_is_set_to_default_or_none",
+        "//build/kernel/kleaf/impl:kcsan_is_set_to_true",
+    ],
+    # All kernel_* from different packages can see this
     visibility = ["//visibility:public"],
 )
 
+# --kcsan=false
 config_setting(
     name = "kcsan_is_false",
     flag_values = {":kcsan": "0"},
@@ -188,9 +254,72 @@ bool_flag(
     visibility = ["//visibility:public"],
 )
 
-# If true, *.gcno files are collected.
+# Deprecated. If true, same as --gcov_mode=profile_all.
 bool_flag(
     name = "gcov",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+# Flag to control gcov and whether *.gcno files are collected.
+#
+# * default: Do nothing
+# * enabled: Enables gcov (CONFIG_GCOV_KERNEL=y)
+# * profile_all: Profiles kernel + modules (CONFIG_GCOV_PROFILE_ALL=y)
+string_flag(
+    name = "gcov_mode",
+    build_setting_default = "default",
+    values = [
+        "default",
+        "enabled",
+        "profile_all",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# gcov_mode_is_enabled matches if GCOV_KERNEL should be y
+selects.config_setting_group(
+    name = "gcov_mode_is_enabled",
+    match_any = [
+        "//build/kernel/kleaf/impl:gcov_flag_is_true",
+        "//build/kernel/kleaf/impl:gcov_mode_flag_is_enabled",
+        "//build/kernel/kleaf/impl:gcov_mode_flag_is_profile_all",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# gcov_mode_is_profile_all matches if GCOV_PROFILE_ALL should be y
+selects.config_setting_group(
+    name = "gcov_mode_is_profile_all",
+    match_any = [
+        "//build/kernel/kleaf/impl:gcov_flag_is_true",
+        "//build/kernel/kleaf/impl:gcov_mode_flag_is_profile_all",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "gcov_is_true",
+    actual = ":gcov_mode_is_profile_all",
+    visibility = ["//visibility:public"],
+)
+
+# If true, kcov is enabled.
+bool_flag(
+    name = "kcov",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "kcov_is_true",
+    flag_values = {":kcov": "1"},
+    visibility = ["//visibility:public"],
+)
+
+# If set, Kconfig treats warnings as errors.
+bool_flag(
+    name = "kconfig_werror",
     build_setting_default = False,
     visibility = ["//visibility:public"],
 )
@@ -242,6 +371,13 @@ bool_flag(
 # Additional symbol lists to add to GKI kernel build
 label_flag(
     name = "user_kmi_symbol_lists",
+    build_setting_default = "//build/kernel/kleaf/impl:empty_filegroup",
+    visibility = ["//visibility:public"],
+)
+
+# Additional unsafe headers to add to GKI kernel build
+label_flag(
+    name = "user_ddk_unsafe_headers",
     build_setting_default = "//build/kernel/kleaf/impl:empty_filegroup",
     visibility = ["//visibility:public"],
 )
@@ -303,15 +439,125 @@ config_setting(
     visibility = ["//visibility:public"],
 )
 
+# Default is true.
 # Use the resolved toolchains for building kernel_* rules.
 # See https://bazel.build/extending/toolchains for how toolchains are resolved.
+# Setting this to false will break the kernel build.
 bool_flag(
     name = "incompatible_kernel_use_resolved_toolchains",
+    build_setting_default = True,
+    visibility = ["//visibility:public"],
+    warn_message = "--noincompatible_kernel_use_resolved_toolchains will no longer be supported.",
+)
+
+# Default is true.
+# If true, keys of hermetic_tools.symlinks are excluded from sandboxes.
+# If false, keys of hermetic_tools.symlinks are added to the sandboxes.
+bool_flag(
+    name = "incompatible_disable_hermetic_tools_symlink_source",
+    build_setting_default = True,
+    visibility = ["//build/kernel:__pkg__"],
+    warn_message = "--noincompatible_disable_hermetic_tools_symlink_source will no longer be supported.",
+)
+
+# If true, kernel_module() cannot be used. Use ddk_module() instead.
+# This will be true by default in the future.
+bool_flag(
+    name = "incompatible_kernel_module_fail",
     build_setting_default = False,
     visibility = ["//visibility:public"],
 )
 
+# Default is false.
+# If true, workaround known issues when building on btrfs, sacrificing
+# hermeticity.
+# For details: b/292212788, or
+#   https://bugzilla.kernel.org/show_bug.cgi?id=217681
+bool_flag(
+    name = "workaround_btrfs_b292212788",
+    build_setting_default = False,
+    visibility = ["//visibility:private"],
+)
+
+config_setting(
+    name = "workaround_btrfs_b292212788_is_true",
+    flag_values = {":workaround_btrfs_b292212788": "1"},
+    visibility = ["//build/kernel:__pkg__"],
+)
+
+# Default is true.
+# If true, build toybox / lz4 from sources.
+bool_flag(
+    name = "toolchain_from_sources",
+    build_setting_default = True,
+    visibility = ["//visibility:private"],
+    warn_message = "--notoolchain_from_sources will no longer be supported.",
+)
+
+config_setting(
+    name = "toolchain_from_sources_is_true",
+    flag_values = {":toolchain_from_sources": "1"},
+    visibility = ["//build/kernel:__pkg__"],
+)
+
+# If true, build depmod from sources
+bool_flag(
+    name = "depmod_from_sources",
+    build_setting_default = False,
+    visibility = ["//visibility:private"],
+)
+
+config_setting(
+    name = "depmod_from_sources_is_true",
+    flag_values = {":depmod_from_sources": "1"},
+    visibility = ["//build/kernel:__pkg__"],
+)
+
+# Default is true.
+# If true, use pigz as drop-in replacement for gzip.
+bool_flag(
+    name = "gzip_is_pigz",
+    build_setting_default = True,
+    visibility = ["//visibility:private"],
+    warn_message = "--nogzip_is_pigz will no longer be supported.",
+)
+
+config_setting(
+    name = "gzip_is_pigz_is_true",
+    flag_values = {":gzip_is_pigz": "1"},
+    visibility = ["//build/kernel:__pkg__"],
+)
+
 # Debug options
+
+# Flag to control whether enable debug features in the kernel
+# If true, enable debug.
+# If enabled, //build/kernel/kleaf/impl/defconfig will be applied as additional defconfig fragment
+bool_flag(
+    name = "debug",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+# One of the following:
+# --debug --lto=default
+# --debug --lto=none
+selects.config_setting_group(
+    name = "debug_is_true",
+    match_all = [
+        "//build/kernel/kleaf/impl:lto_is_set_to_default_or_none",
+        "//build/kernel/kleaf/impl:debug_is_set_to_true",
+    ],
+    # All kernel_* from different packages can see this
+    visibility = ["//visibility:public"],
+)
+
+# --debug=false
+config_setting(
+    name = "debug_is_false",
+    flag_values = {":debug": "0"},
+    visibility = ["//visibility:public"],
+)
 
 # Runs all script invocations with `set -x`
 # and a trap that executes `date` after every command.
@@ -354,6 +600,7 @@ string_flag(
         "none",
     ],
     visibility = ["//visibility:public"],
+    warn_message = "--debug_cache_dir_conflict will no longer be supported.",
 )
 
 config_setting(
@@ -379,10 +626,10 @@ selects.config_setting_group(
 )
 
 # Debug flag to control make verbosity
-# E (default) = Error (-s)
-# I = Info
-# D = Debug (V=1)
-# V = Verbose (V=2)
+# E (default): Only print errors (make -s)
+# I: print brief description of make targets being built (make)
+# D: print full commands (make V=1)
+# V: print the reason for the rebuild of each make target (make V=2)
 string_flag(
     name = "debug_make_verbosity",
     build_setting_default = "E",
@@ -395,11 +642,26 @@ string_flag(
     visibility = ["//visibility:public"],
 )
 
+# If set, print platforms and selected libc for selected rules.
+bool_flag(
+    name = "debug_print_platforms",
+    build_setting_default = False,
+    visibility = ["//build/kernel:__subpackages__"],
+)
+
 # Debug option to modify GKI build config via build config fragments.
 # By default it points to an empty filegroup.
 label_flag(
     name = "gki_build_config_fragment",
     build_setting_default = "//build/kernel/kleaf/impl:empty_filegroup",
+    visibility = ["//visibility:public"],
+)
+
+# Whether --gki_build_config_fragment is NOT set
+# Note: this does not cover the case when the filegroup is empty.
+config_setting(
+    name = "gki_build_config_fragment_is_unset",
+    flag_values = {":gki_build_config_fragment": "//build/kernel/kleaf/impl:empty_filegroup"},
     visibility = ["//visibility:public"],
 )
 
@@ -411,6 +673,62 @@ label_flag(
     name = "defconfig_fragment",
     build_setting_default = "//build/kernel/kleaf/impl:empty_filegroup",
     visibility = ["//visibility:public"],
+)
+
+# Default is True. A kernel_build() inherits pre_defconfig_fragments
+# from its base_kernel attribute.
+bool_flag(
+    name = "inherit_pre_defconfig_fragments_from_base_kernel",
+    build_setting_default = True,
+    visibility = ["//visibility:public"],
+)
+
+# Default is True. A kernel_build() inherits post_defconfig_fragments,
+# page_size, sanitizers etc. from its base_kernel attribute. See doc for
+# `kernel_build()`.
+bool_flag(
+    name = "inherit_post_defconfig_fragments_from_base_kernel",
+    build_setting_default = True,
+    visibility = ["//visibility:public"],
+)
+
+# If true, enable Rust support
+bool_flag(
+    name = "rust",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "rust_is_enabled",
+    flag_values = {":rust": "1"},
+    visibility = ["//build/kernel/kleaf/impl/defconfig:__subpackages__"],
+)
+
+# If true, enable Rust Ashmem driver
+bool_flag(
+    name = "rust_ashmem",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "ashmem_is_rust",
+    flag_values = {":rust_ashmem": "1"},
+    visibility = ["//build/kernel/kleaf/impl/defconfig:__subpackages__"],
+)
+
+# If true, enable Zstd dwarf compression
+bool_flag(
+    name = "zstd_dwarf_compression",
+    build_setting_default = True,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "zstd_dwarf_compression_is_disabled",
+    flag_values = {":zstd_dwarf_compression": "0"},
+    visibility = ["//build/kernel/kleaf/impl/defconfig:__subpackages__"],
 )
 
 # If true, enable CONFIG_GDB_SCRIPTS and collect gdb scripts.
@@ -428,11 +746,26 @@ config_setting(
     visibility = ["//visibility:public"],
 )
 
+# Similar to --kgdb but only enables CONFIG_GDB_SCRIPTS.
+bool_flag(
+    name = "gdb",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "gdb_is_true",
+    flag_values = {":gdb": "1"},
+    visibility = ["//visibility:public"],
+)
+
 bool_flag(
     name = "use_prebuilt_gki",
     build_setting_default = False,
     # Visible to any package that calls define_common_kernels()
     visibility = ["//visibility:public"],
+    warn_message = """Use kernel_prebuilt_ext.declare_kernel_prebuilts instead.
+    See build/kernel/kleaf/docs/ddk/workspace.md for details.""",
 )
 
 config_setting(
@@ -447,12 +780,66 @@ bool_flag(
     name = "use_signed_prebuilts",
     build_setting_default = False,
     visibility = ["//visibility:private"],
+    warn_message = """Use kernel_prebuilt_ext.declare_kernel_prebuilts instead.
+    See build/kernel/kleaf/docs/ddk/workspace.md for details.""",
 )
 
 config_setting(
     name = "use_signed_prebuilts_is_true",
     flag_values = {":use_signed_prebuilts": "1"},
     # Visible to any package that calls define_common_kernels()
+    visibility = ["//visibility:public"],
+)
+
+# For prebuilt binaries, use musl variant.
+# Experimental: some prebuilt binaries may still be using the glibc variant.
+# See build/kernel/kleaf/docs/musl.md
+bool_flag(
+    name = "musl_prebuilts",
+    build_setting_default = False,
+    visibility = ["//visibility:private"],
+)
+
+config_setting(
+    name = "musl_prebuilts_is_true",
+    flag_values = {":musl_prebuilts": "1"},
+    visibility = ["//build/kernel:__subpackages__"],
+)
+
+# Experimental: Kbuild builds host tools against musl libc.
+# See build/kernel/kleaf/docs/musl.md
+bool_flag(
+    name = "musl_kbuild",
+    build_setting_default = False,
+    visibility = ["//visibility:private"],
+)
+
+config_setting(
+    name = "musl_kbuild_is_true",
+    flag_values = {":musl_kbuild": "1"},
+    visibility = ["//visibility:public"],
+)
+
+# For hermetic tools built from sources, use musl libc.
+# Experimental: some hermetic tools built from sources may still be using glibc.
+# See build/kernel/kleaf/docs/musl.md
+bool_flag(
+    name = "musl_tools_from_sources",
+    build_setting_default = False,
+    visibility = ["//visibility:private"],
+)
+
+config_setting(
+    name = "musl_tools_from_sources_is_true",
+    flag_values = {":musl_tools_from_sources": "1"},
+    visibility = ["//visibility:public"],
+)
+
+# Optimize the size of the sandbox for ddk_config() and
+# ddk_module()'s config with the best effort.
+bool_flag(
+    name = "optimize_ddk_config_actions",
+    build_setting_default = True,
     visibility = ["//visibility:public"],
 )
 
@@ -477,10 +864,24 @@ print_flags(
     flags = [
         ":kasan",
         ":kasan_sw_tags",
+        ":kasan_generic",
         ":kcsan",
         ":kbuild_symtypes",
         ":lto",
     ] + [":config_" + value for value in _config_values],
+)
+
+# If true, enable kernel live patching.
+bool_flag(
+    name = "livepatch",
+    build_setting_default = False,
+    visibility = ["//visibility:private"],
+)
+
+config_setting(
+    name = "livepatch_is_true",
+    flag_values = {":livepatch": "1"},
+    visibility = ["//visibility:public"],
 )
 
 # Tools visible to all packages that uses kernel_build.
@@ -570,6 +971,7 @@ filegroup(
 py_library(
     name = "buildozer_command_builder",
     srcs = ["buildozer_command_builder.py"],
+    imports = ["."],
     srcs_version = "PY3",
     visibility = ["//build/kernel/kleaf:__subpackages__"],
 )
@@ -598,40 +1000,45 @@ bzl_library(
     deps = [":hermetic_tools_def"],
 )
 
-# Kleaf API Docs. To view them:
-#   Refer to kleaf/docs/api_reference.md
-docs(
-    name = "docs",
-    srcs = [
+# Used by kernel trees to build allmodconfig targets.
+phony_defconfig(
+    name = "allmodconfig",
+    visibility = ["//visibility:public"],
+)
+
+# Export bzl files to docs/ package
+exports_files(
+    [
         "common_kernels.bzl",
         "constants.bzl",
         "directory_with_structure.bzl",
-        "download_repo.bzl",
         "fail.bzl",
         "hermetic_tools.bzl",
         "kernel.bzl",
+        "kernel_prebuilt_ext.bzl",
         "key_value_repo.bzl",
         "print_debug.bzl",
         "update_source_file.bzl",
-        "workspace.bzl",
-        "workspace_epilog.bzl",
     ],
-    default = "kernel.bzl",
-    deps = [
-        "//build/bazel_common_rules/dist",
-        "//build/bazel_common_rules/exec",
-        "//build/bazel_common_rules/workspace",
-        "//build/kernel/kleaf/artifact_tests",
-        "//build/kernel/kleaf/impl",
-        "//prebuilts/clang/host/linux-x86/kleaf:register",
-        "@bazel_skylib//:workspace",
-        "@bazel_skylib//lib:dicts",
-        "@bazel_skylib//lib:paths",
-        "@bazel_skylib//lib:selects",
-        "@bazel_skylib//lib:unittest",
-        "@bazel_skylib//rules:common_settings",
-        "@kernel_toolchain_info//:dict",
-    ],
+    visibility = ["//build/kernel/kleaf/docs:__pkg__"],
+)
+
+alias(
+    name = "docs",
+    actual = "//build/kernel/kleaf/docs",
+    deprecation = "Use //build/kernel/kleaf/docs instead.",
+)
+
+alias(
+    name = "docs_server",
+    actual = "//build/kernel/kleaf/docs:docs_dist",
+    deprecation = "Use //build/kernel/kleaf/docs:docs_dist instead.",
+)
+
+alias(
+    name = "docs_dist",
+    actual = "//build/kernel/kleaf/docs:docs_dist",
+    deprecation = "Use //build/kernel/kleaf/docs:docs_dist instead.",
 )
 
 #
@@ -639,7 +1046,7 @@ docs(
 #
 _CONTAINER = "gcr.io/androidbuild-re-dockerimage/android-build-remoteexec-image"
 
-_CONTAINER_VERSION = "sha256:582efb38f0c229ea39952fff9e132ccbe183e14869b39888010dacf56b360d62"
+_CONTAINER_VERSION = "sha256:1eb7f64b9e17102b970bd7a1af7daaebdb01c3fb777715899ef462d6c6d01a45"
 
 platform(
     name = "rbe_platform",
@@ -665,6 +1072,7 @@ empty_test(
 py_test(
     name = "check_declared_output_list_test",
     srcs = ["check_declared_output_list_test.py"],
+    imports = ["."],
     python_version = "PY3",
     deps = [
         ":check_declared_output_list",
@@ -678,9 +1086,26 @@ test_suite(
     tests = [
         ":check_declared_output_list_test",
         ":empty_test",
-        "//build/bazel_common_rules/exec/tests",
+        "//build/kernel:init_ddk_test",
+        "//build/kernel/kleaf/impl:check_config_test",
         "//build/kernel/kleaf/impl:get_kmi_string_test",
+        "//build/kernel/kleaf/impl:visibility_test",
         "//build/kernel/kleaf/tests",
         "//prebuilts/build-tools/tests",
+    ],
+)
+
+# Declare py_library for Bazel wrapper for testing purposes.
+
+py_library(
+    name = "wrapper",
+    srcs = [
+        "bazel.py",
+        "kleaf_help.py",
+    ],
+    imports = ["."],
+    visibility = ["//build/kernel:__subpackages__"],
+    deps = [
+        "//build/kernel/kleaf/impl:default_host_tools",
     ],
 )

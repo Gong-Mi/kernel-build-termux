@@ -2,14 +2,22 @@
 
 This documentation summarizes principles used in Kleaf development.
 
-### Style Guides
+[TOC]
+
+## Style Guides
 
 * Follow [.bzl style guide](https://bazel.build/rules/bzl-style) for
   [Starlark](https://bazel.build/rules/language) files.
 * Follow [BUILD Style Guide](https://bazel.build/build/style-guide) for BUILD
   files.
 
-### Conventions
+For Python:
+* Use PEP 8 for formatting. Our team uses autopep8.
+* Use [.pylintrc](../../.pylintrc) for linting. The file is copied from
+  [https://google.github.io/styleguide/pylintrc](https://google.github.io/styleguide/pylintrc)
+  with indent size changed to 4 to follow PEP 8.
+
+## Conventions
 
 * Follow these [conventions](https://bazel.build/extending/macros#conventions)
   for Macros, in particular:
@@ -23,7 +31,7 @@ This documentation summarizes principles used in Kleaf development.
     and thus individual test names change as well. Continuous testing processes
     may be confused and show incomplete test histories because of name changes.
 
-#### "DAMP" BUILD.bazel files {#damp}
+### "DAMP" BUILD.bazel files {#damp}
 
 `BUILD.bazel` files should apply the "DAMP" (descriptive and meaningful
 phrases) rule, as opposed to the "DRY" (do not repeat yourself) rule that is
@@ -102,10 +110,55 @@ due to backwards compatibility of the API, they might not be completely
 - `define_common_kernels`
 - etc.
 
-### Performance
+## Performance
 
 * For performance optimizations follow the tips in
   [Optimizing Performance](https://bazel.build/rules/performance).
   * E.g. Use `depsets` instead of `lists`; `depsets` are a tree of objects that
   can be concatenated effortlessly.`lists` are concatenated by copying contents.
 
+### Prefer depset over `ctx.files.X` in rules
+
+In general, in rule implementations, prefer depsets and avoid using `ctx.files.X`.
+
+- If you need a `depset`, prefer
+  `depset(transitive = [target.files for target in ctx.attr.X])`. This is more
+  memory efficient because it does not retain the `ctx.files.X` list.
+  Instead, it only creates the depset tree using existing depsets in memory.
+  - If there are too many labels in attribute `X`, you may micro-optimize by
+    assingning the depset to a variable instead of computing it every time,
+    or using an intermediate `filegroup`. Use Bazel profiles to confirm time
+    reduction before doing micro-optimization.
+- If you need a `list[File]`, and the list is generally small, `ctx.files.X`
+  is okay to use. Note that `ctx.files.X` is lazily computed when you request
+  the list. If you keep a large list around, there may be a memory impact.
+- If you need a `list[File]` but it is large, consider optimizing your
+  implementation so it works with `depset`s.
+- `ctx.file.X` is okay to use because there's only a single file.
+
+## Updating external repositories
+
+Inside the kernel tree, run:
+
+```sh
+prebuilts/kernel-build-tools/linux-x86/bin/external_updater update <project_path> --no-build
+```
+
+Example:
+
+```sh
+prebuilts/kernel-build-tools/linux-x86/bin/external_updater update external/python/absl-py --no-build
+```
+
+Always prefer tags. For example, if you are prompted with:
+
+```
+Current version: v1.4.0
+Latest version: v2.1.0
+Alternative latest version: fae7e951d46011fdaf62685893ef4efd48544c0a
+Out of date!
+Would you like to upgrade to sha fae7e951d46011fdaf62685893ef4efd48544c0a instead of tag v2.1.0? (yes/no)
+We DO NOT recommend upgrading to sha fae7e951d46011fdaf62685893ef4efd48544c0a.
+```
+
+Enter "no" and proceed.

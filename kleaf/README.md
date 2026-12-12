@@ -1,6 +1,8 @@
 # Kleaf - Building Android Kernels with Bazel
 
-## Table of contents
+[TOC]
+
+### Getting started
 
 [Introduction to Kleaf](docs/kleaf.md)
 
@@ -8,31 +10,39 @@
 
 [Creating distributions](docs/dist.md)
 
+[Driver Development Kit (DDK)](docs/ddk/main.md)
+
+[Cheatsheet](docs/cheatsheet.md)
+
+### Configuring your build
+
 [`build.sh` build configs](docs/build_configs.md)
 
 [Configuring kernel\_build](docs/kernel_config.md)
+
+### ABI monitoring
 
 [Support ABI monitoring (GKI)](docs/abi.md)
 
 [Support ABI monitoring (Device)](docs/abi_device.md)
 
-[Handling SCM version](docs/scmversion.md)
+### Debugging and testing
 
 [Resolving common errors](docs/errors.md)
 
 [Kleaf testing](docs/testing.md)
 
+[Debugging Kleaf](docs/debugging.md)
+
+[Visualizing dependencies](docs/dependencies.md)
+
+### Advanced topics
+
+[Handling SCM version](docs/scmversion.md)
+
 [Building against downloaded prebuilts](docs/download_prebuilt.md)
 
-[Customize workspace](docs/workspace.md)
-
-[Cheatsheet](docs/cheatsheet.md)
-
-[Kleaf Development](docs/kleaf_development.md)
-
-[Driver Development Kit (DDK)](docs/ddk/main.md)
-
-[Debugging Kleaf](docs/debugging.md)
+[Bzlmod support (also: setting up workspace)](docs/bzlmod.md)
 
 [Building `compile_commands.json`](docs/compile_commands.md)
 
@@ -44,7 +54,11 @@
 
 [Checkpatch](docs/checkpatch.md)
 
-### Configurations
+[Kleaf Development](docs/kleaf_development.md)
+
+[Discover newest Kleaf features in Canary](docs/canary.md)
+
+### Configurations in command line
 
 `--config=fast`: [Make local builds faster](docs/fast.md)
 
@@ -53,6 +67,10 @@
 `--config=release`: [Release builds](docs/release.md)
 
 `--config=stamp`: [Handling SCM version](docs/scmversion.md)
+
+`--config=canary`: [Kleaf Canary Features](docs/canary.md)
+
+`--config=musl`: [Use musl libc for host binaries](docs/musl.md)
 
 ### Flags
 

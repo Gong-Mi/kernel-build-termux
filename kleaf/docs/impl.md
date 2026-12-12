@@ -1,31 +1,20 @@
 # Build your kernels and drivers with Bazel
 
+[TOC]
+
 **Note**:
 You may view the documentation for the following Bazel rules and macros on
 Android Continuous Integration. See
 [API Reference and Documentation for all rules](api_reference.md).
 
-## Manifest changes
+## Setting up the workspace
 
-Make the following changes to the kernel manifest to support Bazel build.
-
-* Add `tools/bazel` symlink to `build/kernel/kleaf/bazel.sh`
-* Add `WORKSPACE` symlink to `build/kernel/kleaf/bazel.WORKSPACE`
-  * See [workspace.md](workspace.md) for building with a custom workspace.
-* Dependent repositories for Bazel, including:
-    * [prebuilts/bazel/linux-x86\_64](https://android.googlesource.com/platform/prebuilts/bazel/linux-x86_64/)
-    * [prebuilts/jdk/jdk11](https://android.googlesource.com/platform/prebuilts/jdk/jdk11/)
-    * [build/bazel\_common\_rules](https://android.googlesource.com/platform/build/bazel_common_rules/)
-    * [external/bazel-skylib](https://android.googlesource.com/platform/external/bazel-skylib/)
-    * [external/stardoc](https://android.googlesource.com/platform/external/stardoc/)
-
-Example for Pixel 2021:
-
-[https://android.googlesource.com/kernel/manifest/+/refs/heads/gs-android-gs-raviole-mainline/default.xml](https://android.googlesource.com/kernel/manifest/+/refs/heads/gs-android-gs-raviole-mainline/default.xml)
-
-Example for Android Common Kernel and Cloud Android kernel:
-
-[https://android.googlesource.com/kernel/manifest/+/refs/heads/common-android-mainline/default.xml](https://android.googlesource.com/kernel/manifest/+/refs/heads/common-android-mainline/default.xml)
+* (Recommended) To use Kleaf tooling as a dependent Bazel module, see
+  [Setting up DDK workspace](ddk/workspace.md).
+* To use Kleaf tooling as the root Bazel module, see
+  [Use @kleaf as root module (legacy)](bzlmod.md#use-kleaf-as-root-module-legacy).
+* Building without Bzlmod is deprecated and will not be supported in
+  Android 16 and above.
 
 ## Building a custom kernel
 
@@ -207,24 +196,22 @@ Example for Pixel 2021 (see the `kernel_images` target named `slider_images`):
 
 [https://android.googlesource.com/kernel/google-modules/raviole-device/+/refs/heads/android13-gs-raviole-5.15/BUILD.bazel](https://android.googlesource.com/kernel/google-modules/raviole-device/+/refs/heads/android13-gs-raviole-5.15/BUILD.bazel)
 
-### Step 5: Define a target for distribution {#step-5}
+### Step 5: Define targets for distribution {#step-5}
 
-Define a `copy_to_dist_dir` target that includes the targets you want in the
-distribution directory. The name of this `copy_to_dist_dir` target is usually
-the name of your device with `_dist` appended to it, e.g. `tuna_dist`.
+Define a `pkg_files` target and a `pkg_install` target that includes the targets
+you want in the distribution directory. The name of this `pkg_install` target
+is usually the name of your device with `_dist` appended to it, e.g.
+`tuna_dist`.
 
-Set `flat = True` so the directory structure within `dist_dir` is flattened.
+You may set `strip_prefix = strip_prefix.files_only()` so the directory
+structure within `destdir` is flattened. If an alternative directory structure
+is desired, use other rules and functions in `@rules_pkg//pkg:mappings.bzl`
+to achieve this.
 
-Set `dist_dir` so there's less typing at build time. For example:
+It is recommended to set `destdir` so you do not have to specify it in the
+command line every time.
 
-```text
-copy_to_dist_dir(
-   dist_dir = "out/dist"
-)
-```
-
-Add the following to the `data` attribute of the `copy_to_dist_dir` target so
-that the outputs are analogous to those produced by `build/build.sh`:
+Add the following to the `srcs` attribute of the `pkg_files` target:
 
 * The name of the `kernel_build` you have created in Step 1,
   e.g. `:tuna`. This adds all `outs`
@@ -250,9 +237,40 @@ that the outputs are analogous to those produced by `build/build.sh`:
     does not need to be specified, because `module_outs` are added to
     distribution.
 
-Example for Pixel 2021 (see the `copy_to_dist_dir` target named `slider_dist`):
+Then, add the `pkg_files` target to the `srcs` attribute of the `pkg_install`
+target.
 
-[https://android.googlesource.com/kernel/google-modules/raviole-device/+/refs/heads/android13-gs-raviole-5.15/BUILD.bazel](https://android.googlesource.com/kernel/google-modules/raviole-device/+/refs/heads/android13-gs-raviole-5.15/BUILD.bazel)
+Example:
+
+```
+load("@rules_pkg//pkg:install.bzl", "pkg_install")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "strip_prefix")
+
+pkg_files(
+    name = "tuna_files",
+    srcs = [
+        ":tuna",
+        ":tuna_images",
+        ":tuna_modules_install",
+        "//common:kernel_aarch64_uapi_headers",
+        "//common:kernel_aarch64",
+        "//common:kernel_aarch64_modules",
+        "//common:kernel_aarch64_additional_artifacts",
+    ],
+    strip_prefix = strip_prefix.files_only(),
+    visibility = ["//visibility:private"],
+)
+
+pkg_install(
+    name = "tuna_dist",
+    srcs = [":tuna_files"],
+    destdir = "out/tuna/dist",
+    visibility = ["//visibility:private"],
+)
+```
+
+See [rules_pkg](https://github.com/bazelbuild/rules_pkg) for details on how to
+use `pkg_files`, `strip_prefix`, and `pkg_install` properly.
 
 ### Step 6: Build, flash and test
 
@@ -314,11 +332,14 @@ file in the device kernel tree, then create a symlink at the repo root.
 Bazel builds are hermetic by default. Hermeticity is ensured by manually
 declaring each target to depend on `//build/kernel:hermetic-tools`.
 
-At this time of writing (2022-03-08), the following binaries are still
+At this time of writing (2025-01-03), the following binaries are still
 expected from the environement, or host machine, to build the kernel with
 Bazel, in addition to the list of the allowlist of host tools specified in
 `//build/kernel:hermetic-tools`. This is because the following usage does
 not depend on `//build/kernel:hermetic-tools`.
-* `cp` used by [`copy_file`](https://github.com/bazelbuild/bazel-skylib/blob/main/rules/copy_file.bzl)
-  in `copy_to_dist_dir` rules
 * `echo`, `readlink`, `git` used by `build/kernel/kleaf/workspace_status.sh`
+
+If you use the following rules, there are known issues of non-hermeticity:
+
+* [`copy_file`](https://github.com/bazelbuild/bazel-skylib/blob/main/rules/copy_file.bzl)
+  uses `cp` from the host machine

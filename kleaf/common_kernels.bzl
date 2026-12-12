@@ -14,57 +14,34 @@
 
 """Functions that are useful in the common kernel package (usually `//common`)."""
 
-load("@bazel_skylib//lib:dicts.bzl", "dicts")
 load("@bazel_skylib//lib:selects.bzl", "selects")
-load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
-load("//build/bazel_common_rules/dist:dist.bzl", "copy_to_dist_dir")
+load("@rules_pkg//pkg:install.bzl", "pkg_install")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "strip_prefix")
 load("//build/kernel/kleaf/artifact_tests:device_modules_test.bzl", "device_modules_test")
 load("//build/kernel/kleaf/artifact_tests:kernel_test.bzl", "initramfs_modules_options_test")
-load(
-    "//build/kernel/kleaf/impl:constants.bzl",
-    "MODULE_OUTS_FILE_OUTPUT_GROUP",
-    "MODULE_OUTS_FILE_SUFFIX",
-    "TOOLCHAIN_VERSION_FILENAME",
-)
+load("//build/kernel/kleaf/impl:abi/kernel_abi_dist.bzl", "kernel_abi_wrapped_dist_internal")
 load("//build/kernel/kleaf/impl:gki_artifacts.bzl", "gki_artifacts", "gki_artifacts_prebuilts")
-load("//build/kernel/kleaf/impl:kernel_sbom.bzl", "kernel_sbom")
-load("//build/kernel/kleaf/impl:merge_kzip.bzl", "merge_kzip")
-load("//build/kernel/kleaf/impl:out_headers_allowlist_archive.bzl", "out_headers_allowlist_archive")
+load("//build/kernel/kleaf/impl:image/initramfs.bzl", "initramfs")
+load("//build/kernel/kleaf/impl:image/kernel_images.bzl", "kernel_images_filegroup")
+load("//build/kernel/kleaf/impl:kernel_filegroup_declaration.bzl", "kernel_filegroup_declaration")
 load(
-    ":constants.bzl",
+    "//build/kernel/kleaf/impl:kernel_prebuilt_utils.bzl",
     "CI_TARGET_MAPPING",
-    "DEFAULT_GKI_OUTS",
-    "GKI_DOWNLOAD_CONFIGS",
-    "X86_64_OUTS",
 )
+load("//build/kernel/kleaf/impl:kernel_sbom.bzl", "kernel_sbom")
+load("//build/kernel/kleaf/impl:out_headers_allowlist_archive.bzl", "out_headers_allowlist_archive")
+load("//build/kernel/kleaf/tests/defconfig_test:pre_defconfig_fragments_menuconfig_test.bzl", "pre_defconfig_fragments_menuconfig_test")
 load(
     ":kernel.bzl",
     "kernel_abi",
-    "kernel_abi_dist",
     "kernel_build",
-    "kernel_build_config",
-    "kernel_compile_commands",
-    "kernel_filegroup",
-    "kernel_images",
-    "kernel_kythe",
     "kernel_modules_install",
     "kernel_unstripped_modules_archive",
-    "merged_kernel_uapi_headers",
+    "system_dlkm_image",
 )
 load(":print_debug.bzl", "print_debug")
-
-# keys: name of common kernels
-# values: list of keys in target_configs to look up
-_COMMON_KERNEL_NAMES = {
-    "kernel_aarch64": ["kernel_aarch64"],
-    "kernel_aarch64_16k": ["kernel_aarch64_16k", "kernel_aarch64"],
-    "kernel_aarch64_interceptor": ["kernel_aarch64_interceptor", "kernel_aarch64"],
-    "kernel_aarch64_debug": ["kernel_aarch64_debug", "kernel_aarch64"],
-    "kernel_riscv64": ["kernel_riscv64"],
-    "kernel_x86_64": ["kernel_x86_64"],
-    "kernel_x86_64_debug": ["kernel_x86_64_debug", "kernel_x86_64"],
-}
 
 # Always collect_unstripped_modules for common kernels.
 _COLLECT_UNSTRIPPED_MODULES = True
@@ -72,595 +49,135 @@ _COLLECT_UNSTRIPPED_MODULES = True
 # Always strip modules for common kernels.
 _STRIP_MODULES = True
 
-# Always keep a copy of Module.symvers for common kernels.
+# Always keep a copy of Module.symvers and .config for common kernels.
 _KEEP_MODULE_SYMVERS = True
+_KEEP_DOT_CONFIG = True
 
-# glob() must be executed in a BUILD thread, so this cannot be a global
-# variable.
-def _default_target_configs():
-    """Return the default value of `target_configs` of [`define_common_kernels()`](#define_common_kernels).
-    """
-    aarch64_kmi_symbol_list = native.glob(["android/abi_gki_aarch64"])
-    aarch64_kmi_symbol_list = aarch64_kmi_symbol_list[0] if aarch64_kmi_symbol_list else None
-    aarch64_additional_kmi_symbol_lists = native.glob(
-        ["android/abi_gki_aarch64*"],
-        exclude = ["**/*.xml", "**/*.stg", "android/abi_gki_aarch64"],
-    )
-    aarch64_protected_exports_list = (native.glob(["android/abi_gki_protected_exports"]) or [None])[0]
-    aarch64_protected_modules_list = (native.glob(["android/gki_protected_modules"]) or [None])[0]
-    aarch64_trim_and_check = bool(aarch64_kmi_symbol_list) or len(aarch64_additional_kmi_symbol_lists) > 0
-    aarch64_abi_definition_stg = native.glob(["android/abi_gki_aarch64.stg"])
-    aarch64_abi_definition_stg = aarch64_abi_definition_stg[0] if aarch64_abi_definition_stg else None
+# This transition is not needed for GKI
+_GKI_ADD_VMLINUX = False
 
-    # Fallback to android/gki_system_dlkm_modules for backward compatibility reasons.
-    aarch64_gki_system_dlkm_modules = (native.glob(["android/gki_system_dlkm_modules_arm64"]) or ["android/gki_system_dlkm_modules"])[0]
-
-    # Common configs for aarch64*
-    aarch64_common = {
-        "arch": "arm64",
-        "build_config": "build.config.gki.aarch64",
-        "outs": DEFAULT_GKI_OUTS,
-        "gki_system_dlkm_modules": aarch64_gki_system_dlkm_modules,
-    }
-
-    gki_boot_img_sizes = {
-        # Assume BUILD_GKI_BOOT_IMG_SIZE is the following
-        "": "67108864",
-        # Assume BUILD_GKI_BOOT_IMG_LZ4_SIZE is the following
-        "lz4": "53477376",
-        # Assume BUILD_GKI_BOOT_IMG_GZ_SIZE is the following
-        "gz": "47185920",
-    }
-
-    aarch64_abi = {
-        # Assume the value for KMI_SYMBOL_LIST, ADDITIONAL_KMI_SYMBOL_LISTS, ABI_DEFINITION, and KMI_ENFORCED
-        # for build.config.gki.aarch64
-        "kmi_symbol_list": aarch64_kmi_symbol_list,
-        "additional_kmi_symbol_lists": aarch64_additional_kmi_symbol_lists,
-        "protected_exports_list": aarch64_protected_exports_list,
-        "protected_modules_list": aarch64_protected_modules_list,
-        "abi_definition_stg": aarch64_abi_definition_stg,
-        "kmi_enforced": bool(aarch64_abi_definition_stg),
-    }
-
-    # Fallback to android/gki_system_dlkm_modules for backward compatibility reasons.
-    riscv64_gki_system_dlkm_modules = (native.glob(["android/gki_system_dlkm_modules_riscv64"]) or ["android/gki_system_dlkm_modules"])[0]
-
-    # Common configs for riscv64
-    riscv64_common = {
-        "arch": "riscv64",
-        "build_config": "build.config.gki.riscv64",
-        "outs": DEFAULT_GKI_OUTS,
-        # Assume BUILD_GKI_ARTIFACTS=1
-        "build_gki_artifacts": True,
-        "gki_boot_img_sizes": gki_boot_img_sizes,
-        "gki_system_dlkm_modules": riscv64_gki_system_dlkm_modules,
-    }
-
-    # Fallback to android/gki_system_dlkm_modules for backward compatibility reasons.
-    x86_64_gki_system_dlkm_modules = (native.glob(["android/gki_system_dlkm_modules_x86_64"]) or ["android/gki_system_dlkm_modules"])[0]
-
-    # Common configs for x86_64 and x86_64_debug
-    x86_64_common = {
-        "arch": "x86_64",
-        "build_config": "build.config.gki.x86_64",
-        "outs": X86_64_OUTS,
-        # Assume BUILD_GKI_ARTIFACTS=1
-        "build_gki_artifacts": True,
-        "gki_boot_img_sizes": {
-            # Assume BUILD_GKI_BOOT_IMG_SIZE is the following
-            "": "67108864",
-        },
-        "gki_system_dlkm_modules": x86_64_gki_system_dlkm_modules,
-    }
-
-    return {
-        "kernel_aarch64": dicts.add(aarch64_common, aarch64_abi, {
-            # In build.config.gki.aarch64:
-            # - If there are symbol lists: assume TRIM_NONLISTED_KMI=${TRIM_NONLISTED_KMI:-1}
-            # - If there aren't:           assume TRIM_NONLISTED_KMI unspecified
-            "trim_nonlisted_kmi": aarch64_trim_and_check,
-            "kmi_symbol_list_strict_mode": aarch64_trim_and_check,
-            # Assume BUILD_GKI_ARTIFACTS=1
-            "build_gki_artifacts": True,
-            "gki_boot_img_sizes": gki_boot_img_sizes,
-        }),
-        "kernel_aarch64_16k": dicts.add(aarch64_common, {
-            # Assume TRIM_NONLISTED_KMI="" in build.config.gki.aarch64.16k
-            "trim_nonlisted_kmi": False,
-            "page_size": "16k",
-            # Assume BUILD_GKI_ARTIFACTS=1
-            "build_gki_artifacts": True,
-            "gki_boot_img_sizes": gki_boot_img_sizes,
-        }),
-        "kernel_aarch64_interceptor": dicts.add(aarch64_common, {
-            "enable_interceptor": True,
-        }),
-        "kernel_aarch64_debug": dicts.add(aarch64_common, aarch64_abi, {
-            "trim_nonlisted_kmi": False,
-            "kmi_symbol_list_strict_mode": False,
-            # Assume BUILD_GKI_ARTIFACTS=1
-            "build_gki_artifacts": True,
-            "gki_boot_img_sizes": gki_boot_img_sizes,
-        }),
-        "kernel_riscv64": dicts.add(riscv64_common, {
-            # Assume TRIM_NONLISTED_KMI="" in build.config.gki.riscv64
-            "trim_nonlisted_kmi": False,
-        }),
-        "kernel_x86_64": x86_64_common,
-        "kernel_x86_64_debug": dicts.add(x86_64_common, {
-            "trim_nonlisted_kmi": False,
-            "kmi_symbol_list_strict_mode": False,
-        }),
-    }
-
-# buildifier: disable=unnamed-macro
-def define_common_kernels(
-        branch = None,
-        target_configs = None,
-        toolchain_version = None,
-        visibility = None):
-    """Defines common build targets for Android Common Kernels.
-
-    This macro expands to the commonly defined common kernels (such as the GKI
-    kernels and their variants. They are defined based on the conventionally
-    used `BUILD_CONFIG` file and produce usual output files.
-
-    Targets declared for kernel build (parent list item depends on child list item):
-    - `kernel_aarch64_sources`
-    - `kernel_aarch64_dist`
-      - `kernel_aarch64`
-      - `kernel_aarch64_uapi_headers`
-      - `kernel_aarch64_additional_artifacts`
-      - `kernel_aarch64_modules`
-    - `kernel_aarch64_16k_dist`
-      - `kernel_aarch64_16k`
-      - `kernel_aarch64_modules`
-    - `kernel_aarch64_debug_dist`
-      - `kernel_aarch64_debug`
-    - `kernel_riscv64_dist`
-      - `kernel_riscv64`
-    - `kernel_x86_64_sources`
-    - `kernel_x86_64_dist`
-      - `kernel_x86_64`
-      - `kernel_x86_64_uapi_headers`
-      - `kernel_x86_64_additional_artifacts`
-    - `kernel_x86_64_debug_dist`
-      - `kernel_x86_64_debug`
-
-    `<name>` (aka `kernel_{aarch64,riscv64,x86_64}{_16k,_debug}`) targets build the
-    main kernel build artifacts, e.g. `vmlinux`, etc.
-
-    `<name>_sources` are convenience filegroups that refers to all sources required to
-    build `<name>` and related targets.
-
-    `<name>_uapi_headers` targets build `kernel-uapi-headers.tar.gz`.
-
-    `<name>_additional_artifacts` contains additional artifacts that may be added to
-    a distribution. This includes:
-      - Images, including `system_dlkm`, etc.
-      - `kernel-headers.tar.gz`
-
-    `<name>_dist` targets can be run to obtain a distribution outside the workspace.
-
-    Aliases are created to refer to the GKI kernel (`kernel_aarch64`) as
-    "`kernel`" and the corresponding dist target (`kernel_aarch64_dist`) as
-    "`kernel_dist`".
-
-    Targets declared for cross referencing:
-    - `kernel_aarch64_kythe_dist`
-      - `kernel_aarch64_kythe`
-
-    Targets declared for Bazel rules analysis for debugging purposes:
-    - `kernel_aarch64_print_configs`
-    - `kernel_aarch64_debug_print_configs`
-    - `kernel_riscv64_print_configs`
-    - `kernel_riscv64_debug_print_configs`
-    - `kernel_x86_64_print_configs`
-    - `kernel_x86_64_debug_print_configs`
-
-    **ABI monitoring**
-    On branches with ABI monitoring turned on (aka KMI symbol lists are checked
-    in; see argument `target_configs`), the following targets are declared:
-
-    - `kernel_aarch64_abi`
-
-    See [`kernel_abi()`](#kernel_abi) for details.
-
-    **Prebuilts**
-
-    You may set the argument `--use_prebuilt_gki` to a GKI prebuilt build number
-    on [ci.android.com](http://ci.android.com). The format is:
-
-    ```
-    bazel <command> --use_prebuilt_gki=<build_number> <targets>
-    ```
-
-    For example, the following downloads GKI artifacts of build number 8077484 (assuming
-    the current package is `//common`):
-
-    ```
-    bazel build --use_prebuilt_gki=8077484 //common:kernel_aarch64_download_or_build
-    ```
-
-    If you leave out the `--use_prebuilt_gki` argument, the command is equivalent to
-    `bazel build //common:kernel_aarch64`, which builds kernel from source.
-
-    `<name>_download_or_build` targets builds `<name>` from source if the `use_prebuilt_gki`
-    is not set, and downloads artifacts of the build number from
-    [ci.android.com](http://ci.android.com) if it is set. The build number is spe
-
-    - `kernel_aarch64_download_or_build`
-      - `kernel_aarch64_additional_artifacts_download_or_build`
-      - `kernel_aarch64_uapi_headers_download_or_build`
-
-    Note: If a device should build against downloaded prebuilts unconditionally, set
-    `--use_prebuilt_gki` and a fixed build number in `device.bazelrc`. For example:
-    ```
-    # device.bazelrc
-    build --use_prebuilt_gki
-    build --action_env=KLEAF_DOWNLOAD_BUILD_NUMBER_MAP="gki_prebuilts=8077484"
-    ```
-
-    This is equivalent to specifying `--use_prebuilt_gki=8077484` for all Bazel commands.
-
-    To include prebuilts for the `16k` variant make sure to include `gki_prebuilts_aarch64_16k`:
-    ```
-    # device.bazelrc
-    build --use_prebuilt_gki
-    build --action_env=KLEAF_DOWNLOAD_BUILD_NUMBER_MAP="gki_prebuilts=12742164,gki_prebuilts_aarch64_16k=12742164"
-    ```
-
-    You may set `--use_signed_prebuilts` to download the signed boot images instead
-    of the unsigned one. This requires `--use_prebuilt_gki` to be set to a signed build.
-
-    Args:
-      branch: **Deprecated**. This attribute is ignored.
-
-        This used to be used to calculate the default `--dist_dir`, which was
-        `out/{branch}/dist`. This was expected to be
-        the value of `BRANCH` in `build.config`. If not set, it was loaded
-        from `common/build.config.constants` **in `//{common_kernel_package}`**
-        where `common_kernel_package` was supplied to `define_kleaf_workspace()`
-        in the `WORKSPACE` file. Usually, `common_kernel_package = "common"`.
-        Hence, if `define_common_kernels()` was called in a different package, it
-        was required to be supplied.
-
-        Now, the default value of `--dist_dir` is `out/{name}/dist`, so the value
-        of `branch` has no effect. Hence, the attribute is ignored.
-      target_configs: A dictionary, where keys are target names, and
-        values are a dictionary of configurations to override the default
-        configuration for this target.
-
-        The content of `target_configs` should match the following variables in
-        `build.config.gki{,-debug}.{aarch64,riscv64,x86_64}`:
-        - `KMI_SYMBOL_LIST`
-        - `ADDITIONAL_KMI_SYMBOL_LISTS`
-        - `TRIM_NONLISTED_KMI`
-        - `KMI_SYMBOL_LIST_STRICT_MODE`
-        - `GKI_MODULES_LIST` (corresponds to [`kernel_build.module_implicit_outs`](#kernel_build-module_implicit_outs))
-        - `BUILD_GKI_ARTIFACTS`
-        - `BUILD_GKI_BOOT_IMG_SIZE` and `BUILD_GKI_BOOT_IMG_{COMPRESSION}_SIZE`
-
-        The keys of the `target_configs` may be one of the following:
-        - `kernel_aarch64`
-        - `kernel_aarch64_16k`
-        - `kernel_aarch64_debug`
-        - `kernel_riscv64`
-        - `kernel_x86_64`
-        - `kernel_x86_64_debug`
-
-        The values of the `target_configs` should be a dictionary, where keys
-        are one of the following, and values are passed to the corresponding
-        argument in [`kernel_build`](#kernel_build):
-        - `kmi_symbol_list`
-        - `additional_kmi_symbol_lists`
-        - `trim_nonlisted_kmi`
-        - `kmi_symbol_list_strict_mode`
-        - `module_implicit_outs` (corresponds to `GKI_MODULES_LIST`)
-
-        In addition, the values of `target_configs` may contain the following keys:
-        - `build_gki_artifacts`
-        - `gki_boot_img_sizes` (corresponds to `BUILD_GKI_BOOT_IMG_SIZE` and `BUILD_GKI_BOOT_IMG_{COMPRESSION}_SIZE`)
-          - This is a dictionary where keys are lower-cased compression algorithm (e.g. `"lz4"`)
-            and values are sizes (e.g. `BUILD_GKI_BOOT_IMG_LZ4_SIZE`).
-            The empty-string key `""` corresponds to `BUILD_GKI_BOOT_IMG_SIZE`.
-
-        A target is configured as follows. A configuration item for this target
-        is determined by the following, in the following order:
-
-        1. `target_configs[target_name][configuration_item]`, if it exists;
-        2. `default_target_configs[target_name][configuration_item]`, if it exists, where
-           `default_target_configs` contains sensible defaults. See below.
-        3. `None`
-
-        For example, to determine the value of `kmi_symbol_list` of `kernel_aarch64`:
-
-        ```
-        if "kernel_aarch64" in target_configs and "kmi_symbol_list" in target_configs["kernel_aarch64"]:
-            value = target_configs["kernel_aarch64"]["kmi_symbol_list"]
-            # Note: if `target_configs["kernel_aarch64"]["kmi_symbol_list"] == None`, it'll be passed
-            # as None, regardless of value in default_target_configs
-        elif "kernel_aarch64" in default_target_configs and "kmi_symbol_list" in default_target_configs["kernel_aarch64"]:
-            value = default_target_configs["kernel_aarch64"]["kmi_symbol_list"]
-        else:
-            value = None
-
-        kernel_build(..., kmi_symbol_list = value)
-        ```
-
-        The `default_target_configs` above contains sensible defaults:
-        - `kernel_aarch64`:
-          - `kmi_symbol_list = "android/abi_gki_aarch64"` if the file exist, else `None`
-          - `additional_kmi_symbol_list = glob(["android/abi_gki_aarch64*"])` excluding `kmi_symbol_list` and XMLs
-          - `TRIM_NONLISTED_KMI=${TRIM_NONLISTED_KMI:-1}` in `build.config` if there are symbol lists, else empty
-          - `KMI_SYMBOL_LIST_STRICT_MODE=${KMI_SYMBOL_LIST_STRICT_MODE:-1}` in `build.config` if there are symbol lists, else empty
-        - `kernel_aarch64_16k`:
-          - No `kmi_symbol_list` nor `additional_kmi_symbol_lists`
-          - `TRIM_NONLISTED_KMI` is not specified in `build.config`
-          - `KMI_SYMBOL_LIST_STRICT_MODE` is not specified in `build.config`
-        - `kernel_aarch64_debug`:
-          - `kmi_symbol_list = "android/abi_gki_aarch64"` if the file exist, else `None`
-          - `additional_kmi_symbol_list = glob(["android/abi_gki_aarch64*"])` excluding `kmi_symbol_list` and XMLs
-          - `TRIM_NONLISTED_KMI=""` in `build.config`
-          - `KMI_SYMBOL_LIST_STRICT_MODE=""` in `build.config`
-        - `kernel_riscv64`:
-          - No `kmi_symbol_list` nor `additional_kmi_symbol_lists`
-          - `TRIM_NONLISTED_KMI` is not specified in `build.config`
-          - `KMI_SYMBOL_LIST_STRICT_MODE` is not specified in `build.config`
-        - `kernel_x86_64`:
-          - No `kmi_symbol_list` nor `additional_kmi_symbol_lists`
-          - `TRIM_NONLISTED_KMI` is not specified in `build.config`
-          - `KMI_SYMBOL_LIST_STRICT_MODE` is not specified in `build.config`
-        - `kernel_x86_64_debug`:
-          - No `kmi_symbol_list` nor `additional_kmi_symbol_lists`
-          - `TRIM_NONLISTED_KMI=""` in `build.config`
-          - `KMI_SYMBOL_LIST_STRICT_MODE` is not specified in `build.config`
-
-        That is, the default value is:
-        ```
-        aarch64_kmi_symbol_list = glob(["android/abi_gki_aarch64"])
-        aarch64_kmi_symbol_list = aarch64_kmi_symbol_list[0] if aarch64_kmi_symbol_list else None
-        aarch64_additional_kmi_symbol_lists = glob(
-            ["android/abi_gki_aarch64*"],
-            exclude = ["**/*.stg", "android/abi_gki_aarch64"],
-        )
-        aarch64_protected_exports_list = native.glob(["android/abi_gki_protected_exports"])
-        aarch64_protected_exports_list = aarch64_protected_exports_list[0] if aarch64_protected_exports_list else None
-        aarch64_protected_modules_list = native.glob(["android/gki_protected_modules"])
-        aarch64_protected_modules_list = aarch64_protected_modules_list[0] if aarch64_protected_modules_list else None
-        aarch64_trim_and_check = bool(aarch64_kmi_symbol_list) or len(aarch64_additional_kmi_symbol_lists) > 0
-        default_target_configs = {
-            "kernel_aarch64": {
-                "kmi_symbol_list": aarch64_kmi_symbol_list,
-                "additional_kmi_symbol_lists": aarch64_additional_kmi_symbol_lists,
-                "protected_exports_list": aarch64_protected_exports_list,
-                "protected_modules_list": aarch64_protected_modules_list,
-                "trim_nonlisted_kmi": aarch64_trim_and_check,
-                "kmi_symbol_list_strict_mode": aarch64_trim_and_check,
-            },
-            "kernel_aarch64_16k": {
-            },
-            "kernel_aarch64_debug": {
-                "kmi_symbol_list": aarch64_kmi_symbol_list,
-                "additional_kmi_symbol_lists": aarch64_additional_kmi_symbol_lists,
-                "trim_nonlisted_kmi": False,
-            },
-            "kernel_riscv64": {
-            },
-            "kernel_x86_64": {
-            },
-            "kernel_x86_64_debug": {
-                "trim_nonlisted_kmi": False,
-            },
-        }
-        ```
-
-        If `target_configs` is not set explicitly in `define_common_kernels()`:
-
-        |                                   |trim?         |
-        |-----------------------------------|--------------|
-        |`kernel_aarch64`                   |TRIM          |
-        |(with symbol lists)                |              |
-        |(`trim_nonlisted_kmi=True`)        |              |
-        |-----------------------------------|--------------|
-        |`kernel_aarch64`                   |NO TRIM       |
-        |(no symbol lists)                  |              |
-        |(`trim_nonlisted_kmi=None`)        |              |
-        |-----------------------------------|--------------|
-        |`kernel_aarch64_16k`               |NO TRIM       |
-        |(`trim_nonlisted_kmi=None`)        |              |
-        |-----------------------------------|--------------|
-        |`kernel_aarch64_debug`             |NO TRIM       |
-        |(`trim_nonlisted_kmi=False`)       |              |
-        |-----------------------------------|--------------|
-        |`kernel_riscv64`                   |NO TRIM       |
-        |(`trim_nonlisted_kmi=None`)        |              |
-        |-----------------------------------|--------------|
-        |`kernel_x86_64`                    |NO TRIM       |
-        |(`trim_nonlisted_kmi=None`)        |              |
-        |-----------------------------------|--------------|
-        |`kernel_x86_64_debug`              |NO TRIM       |
-        |(`trim_nonlisted_kmi=False`)       |              |
-
-        To print the actual configurations for debugging purposes for e.g.
-        `//common:kernel_aarch64`:
-
-        ```
-        bazel build //common:kernel_aarch64_print_configs
-        ```
-
-      toolchain_version: If not set, use default value in `kernel_build`.
-      visibility: visibility of the `kernel_build` and targets defined for downloaded prebuilts.
-        If unspecified, its value is `["//visibility:public"]`.
-
-        See [`visibility`](https://docs.bazel.build/versions/main/visibility.html).
-    """
-
-    if branch != None:
-        # buildifier: disable=print
-        print(("\nWARNING: {package}: define_common_kernels() no longer uses the branch " +
-               "attribute. Default value of --dist_dir has been changed to out/{{name}}/dist. " +
-               "Please remove the branch attribute from define_common_kernels().").format(
-            package = str(native.package_relative_label(":x")).removesuffix(":x"),
-        ))
-
-    if visibility == None:
-        visibility = ["//visibility:public"]
-
-    # Workaround to set KERNEL_DIR correctly and
-    #  avoid using the fallback (directory of the config).
-    set_kernel_dir_cmd = "KERNEL_DIR=\"{common_package}\"".format(
-        common_package = native.package_name(),
-    )
-    write_file(
-        name = "set_kernel_dir_build_config",
-        content = [set_kernel_dir_cmd, ""],
-        out = "set_kernel_dir_build_config/build.config",
-        visibility = visibility,
-    )
-
-    default_target_configs = _default_target_configs()
-    new_target_configs = {}
-    for name, target_configs_names in _COMMON_KERNEL_NAMES.items():
-        new_target_config = _get_target_config(
-            name = name,
-            target_configs_names = target_configs_names,
-            target_configs = target_configs,
-            default_target_configs = default_target_configs,
-        )
-
-        # On android14-5.15, riscv64 is not supported. However,
-        # default_target_configs still contains riscv64 unconditionally.
-        # Filter it out.
-        if not native.glob([new_target_config["build_config"]]):
-            continue
-        new_target_configs[name] = new_target_config
-    target_configs = new_target_configs
-
-    native.filegroup(
-        name = "common_kernel_sources",
-        srcs = native.glob(
-            ["**"],
-            exclude = [
-                "BUILD.bazel",
-                "**/*.bzl",
-                ".git/**",
-
-                # ctag files
-                "tags",
-                "TAGS",
-
-                # temporary ctag files
-                "tags.temp",
-                "tags.lock",
-
-                # cscope files
-                "cscope.*",
-                "ncscope.*",
-            ],
-        ),
-    )
-
-    for name, target_config in target_configs.items():
-        _define_common_kernel(
-            name = name,
-            toolchain_version = toolchain_version,
-            visibility = visibility,
-            **target_config
-        )
-
-    native.alias(
-        name = "kernel",
-        actual = ":kernel_aarch64",
-    )
-
-    native.alias(
-        name = "kernel_dist",
-        actual = ":kernel_aarch64_dist",
-    )
-
-    string_flag(
-        name = "kernel_kythe_corpus",
-        build_setting_default = "",
-    )
-
-    kythe_candidates = [
-        "kernel_aarch64",
-        "kernel_x86_64",
-        "kernel_riscv64",
-    ]
-
-    merge_kzip(
-        name = "kernel_kythe",
-        srcs = [name + "_kythe" for name in kythe_candidates if name in target_configs],
-    )
-
-    copy_to_dist_dir(
-        name = "kernel_kythe_dist",
-        data = [":kernel_kythe"],
-        flat = True,
-    )
-
-    _define_prebuilts(target_configs = target_configs, visibility = visibility)
-
-def _get_target_config(
-        name,
-        target_configs_names,
-        target_configs,
-        default_target_configs):
-    """Returns arguments to _define_common_kernel for a target."""
-    if target_configs == None:
-        target_configs = {}
-    target_config = {}
-    for target_configs_name in target_configs_names:
-        if target_configs_name in target_configs:
-            target_config = dict(target_configs[target_configs_name])
-            break
-    default_target_config = default_target_configs.get(name, {})
-    for key, default_value in default_target_config.items():
-        target_config.setdefault(key, default_value)
-    return target_config
-
-def _define_common_kernel(
+def common_kernel(
         name,
         outs,
-        arch,
-        build_config,
-        toolchain_version,
-        visibility,
-        enable_interceptor = None,
-        rewrite_absolute_paths_in_config = None,
+        makefile = None,
+        arch = None,
+        visibility = None,
+        defconfig = None,
+        check_defconfig = None,
+        pre_defconfig_fragments = None,
+        post_defconfig_fragments = None,
         kmi_symbol_list = None,
         additional_kmi_symbol_lists = None,
         trim_nonlisted_kmi = None,
         kmi_symbol_list_strict_mode = None,
         kmi_symbol_list_add_only = None,
         module_implicit_outs = None,
-        protected_exports_list = None,
-        protected_modules_list = None,
+        protected_module_names_list = None,
         gki_system_dlkm_modules = None,
         make_goals = None,
         abi_definition_stg = None,
         kmi_enforced = None,
         build_gki_artifacts = None,
         gki_boot_img_sizes = None,
-        page_size = None):
+        page_size = None,
+        deprecation = None,
+        ddk_headers_archive = None,
+        ddk_module_headers = None,
+        extra_dist = None,
+        kcflags = None,
+        system_dlkm_extra_archive_files = None,
+        clang_autofdo_profile = None,
+        generated_headers_for_module = None):
+    """Macro for an Android Common Kernel.
+
+    The following targets are declared as public API:
+    -   `<name>_sources` (e.g. `kernel_aarch64_sources`)
+        -   Convenience filegroups that refers to all sources required to
+            build `<name>` and related targets.
+    -   `<name>` (e.g. `kernel_aarch64`): [`kernel_build()`](kernel.md#kernel_build)
+        -   This build the main kernel build artifacts, e.g. `vmlinux`, etc.
+    -   `<name>_uapi_headers` (e.g. `kernel_aarch64_uapi_headers`)
+        -   build `kernel-uapi-headers.tar.gz`.
+    -   `<name>_modules` (e.g. `kernel_aarch64_modules`)
+    -   `<name>_additional_artifacts` (e.g. `kernel_aarch64_additional_artifacts`)
+        -   contains additional artifacts that may be added to
+            a distribution. This includes:
+            -   Images, including `system_dlkm`, etc.
+            -   `kernel-headers.tar.gz`
+    -   `<name>_dist` (e.g. `kernel_aarch64_dist`)
+        -   can be run to obtain a distribution outside the workspace.
+
+    **ABI monitoring**
+    If `kmi_symbol_list` is set, ABI monitoring is turned on.
+
+    -    `<name>_abi` (e.g. `kernel_aarch64_abi`): [`kernel_abi()`](kernel.md#kernel_abi)
+    -    `<name>_abi_dist` (e.g. `kernel_aarch64_abi_dist`)
+
+    Usually, for ABI monitoring to be fully turned on, you should set:
+    -   `kmi_symbol_list`
+    -   `additional_kmi_symbol_lists`
+    -   `trim_nonlisted_kmi` to True
+    -   `kmi_symbol_list_strict_mode` to True
+    -   `abi_definition_stg` to the ABI definition
+    -   `kmi_enforced` to True
+
+    Args:
+        name: name of the kernel_build().
+        outs: See [kernel_build.outs](kernel.md#kernel_build-outs)
+        arch: See [kernel_build.arch](kernel.md#kernel_build-arch)
+        makefile: See [kernel_build.makefile](kernel.md#kernel_build-makefile)
+        defconfig: See [kernel_build.defconfig](kernel.md#kernel_build-defconfig)
+        check_defconfig: Non-configurable. See [kernel_build.check_defconfig](kernel.md#kernel_build-check_defconfig).
+
+            If value is `None`, default value is the following:
+            -   If `--gki_build_config_fragment` is set, default is "disabled".
+            -   Otherwise:
+                -   If `pre_defconfig_fragments` is set, default is "match".
+                -   Otherwise, default is "minimized".
+
+        pre_defconfig_fragments: See [kernel_build.pre_defconfig_fragments](kernel.md#kernel_build-pre_defconfig_fragments)
+        post_defconfig_fragments: See [kernel_build.post_defconfig_fragments](kernel.md#kernel_build-post_defconfig_fragments)
+        kmi_symbol_list: See [kernel_build.kmi_symbol_list](kernel.md#kernel_build-kmi_symbol_list)
+        additional_kmi_symbol_lists: See [kernel_build.additional_kmi_symbol_lists](kernel.md#kernel_build-additional_kmi_symbol_lists)
+        trim_nonlisted_kmi: See [kernel_build.trim_nonlisted_kmi](kernel.md#kernel_build-trim_nonlisted_kmi)
+        kmi_symbol_list_strict_mode: See [kernel_build.kmi_symbol_list_strict_mode](kernel.md#kernel_build-kmi_symbol_list_strict_mode)
+        module_implicit_outs: See [kernel_build.module_implicit_outs](kernel.md#kernel_build-module_implicit_outs)
+        kmi_symbol_list_add_only: See [kernel_abi.kmi_symbol_list_add_only](kernel.md#kernel_abi-kmi_symbol_list_add_only)
+        protected_module_names_list: See [kernel_config.protected_module_names_list](kernel.md#kernel_config-protected_module_names_list)
+        make_goals: See [kernel_build.make_goals](kernel.md#kernel_build-make_goals)
+        abi_definition_stg: See [kernel_abi.abi_definition_stg](kernel.md#kernel_abi-abi_definition_stg)
+        kmi_enforced: See [kernel_abi.kmi_enforced](kernel.md#kernel_abi-kmi_enforced)
+        page_size: See [kernel_build.page_size](kernel.md#kernel_build-page_size)
+        ddk_module_headers: See [kernel_build.ddk_module_headers](kernel.md#kernel_build-ddk_module_headers)
+        gki_system_dlkm_modules: system_dlkm module_list
+        build_gki_artifacts: nonconfigurable. If true, build GKI artifacts under
+            target name `<name>_gki_artifacts`.
+        gki_boot_img_sizes: gki_artifacts.boot_img_sizes
+        visibility: default visibility for some targets instantiated with this macro
+        deprecation: If set, mark target deprecated with given message.
+        ddk_headers_archive: nonconfigurable. Target to the archive packing DDK headers
+        extra_dist: extra targets added to `<name>_dist`
+        kcflags: [kernel_build.kcflags](kernel.md#kernel_build-kcflags)
+        system_dlkm_extra_archive_files: [system_dlkm_image.internal_extra_archive_files](#system_dlkm_image-internal_extra_archive_files)
+        clang_autofdo_profile: See [kernel_build.clang_autofdo_profile](kernel.md#kernel_build-clang_autofdo_profile)
+        generated_headers_for_module: See [kernel_build.generated_headers_for_module](kernel.md#kernel_build-generated_headers_for_module)
+    """
     json_target_config = dict(
         name = name,
         outs = outs,
         arch = arch,
-        build_config = build_config,
-        toolchain_version = toolchain_version,
+        makefile = makefile,
+        defconfig = defconfig,
+        check_defconfig = check_defconfig,
+        pre_defconfig_fragments = pre_defconfig_fragments,
+        post_defconfig_fragments = post_defconfig_fragments,
         visibility = visibility,
-        enable_interceptor = enable_interceptor,
         kmi_symbol_list = kmi_symbol_list,
         additional_kmi_symbol_lists = additional_kmi_symbol_lists,
         trim_nonlisted_kmi = trim_nonlisted_kmi,
         kmi_symbol_list_strict_mode = kmi_symbol_list_strict_mode,
         module_implicit_outs = module_implicit_outs,
-        protected_exports_list = protected_exports_list,
-        protected_modules_list = protected_modules_list,
+        protected_module_names_list = protected_module_names_list,
         gki_system_dlkm_modules = gki_system_dlkm_modules,
         make_goals = make_goals,
         abi_definition_stg = abi_definition_stg,
@@ -668,13 +185,19 @@ def _define_common_kernel(
         build_gki_artifacts = build_gki_artifacts,
         gki_boot_img_sizes = gki_boot_img_sizes,
         page_size = page_size,
+        deprecation = deprecation,
+        ddk_headers_archive = ddk_headers_archive,
+        ddk_module_headers = ddk_module_headers,
+        extra_dist = extra_dist,
+        generated_headers_for_module = generated_headers_for_module,
     )
-    json_target_config = json.encode_indent(json_target_config, indent = "    ")
-    json_target_config = json_target_config.replace("null", "None")
 
     print_debug(
         name = name + "_print_configs",
-        content = "_define_common_kernel(**{})".format(json_target_config),
+        content = "common_kernel({})".format("".join([
+            "    {} = {},\n".format(k, repr(v))
+            for k, v in json_target_config.items()
+        ])),
         tags = ["manual"],
     )
 
@@ -699,15 +222,11 @@ def _define_common_kernel(
         srcs = all_kmi_symbol_lists,
     )
 
-    kernel_build_config(
-        name = name + "_build_config",
-        srcs = [
-            # do not sort
-            ":set_kernel_dir_build_config",
-            build_config,
-            Label("//build/kernel/kleaf:gki_build_config_fragment"),
-        ],
-    )
+    if check_defconfig == None:
+        check_defconfig = select({
+            Label("//build/kernel/kleaf:gki_build_config_fragment_is_unset"): "match" if pre_defconfig_fragments else "minimized",
+            "//conditions:default": "disabled",
+        })
 
     kernel_build(
         name = name,
@@ -722,23 +241,34 @@ def _define_common_kernel(
             "certs/signing_key.pem",
             "certs/signing_key.x509",
         ],
-        build_config = name + "_build_config",
-        enable_interceptor = enable_interceptor,
+        build_config = Label("//build/kernel/kleaf:gki_build_config_fragment"),
+        makefile = makefile,
+        check_defconfig = check_defconfig,
+        defconfig = defconfig,
+        pre_defconfig_fragments = pre_defconfig_fragments,
+        post_defconfig_fragments = post_defconfig_fragments,
         visibility = visibility,
         collect_unstripped_modules = _COLLECT_UNSTRIPPED_MODULES,
         strip_modules = _STRIP_MODULES,
-        toolchain_version = toolchain_version,
         keep_module_symvers = _KEEP_MODULE_SYMVERS,
-        rewrite_absolute_paths_in_config = rewrite_absolute_paths_in_config,
+        keep_dot_config = _KEEP_DOT_CONFIG,
         kmi_symbol_list = kmi_symbol_list,
         additional_kmi_symbol_lists = additional_kmi_symbol_lists,
         trim_nonlisted_kmi = trim_nonlisted_kmi,
         kmi_symbol_list_strict_mode = kmi_symbol_list_strict_mode,
         module_implicit_outs = module_implicit_outs,
-        protected_exports_list = protected_exports_list,
-        protected_modules_list = protected_modules_list,
+        protected_module_names_list = protected_module_names_list,
         make_goals = make_goals,
         page_size = page_size,
+        deprecation = deprecation,
+        pack_module_env = True,
+        ddk_module_defconfig_fragments = [
+            Label("//build/kernel/kleaf/impl/defconfig:signing_modules_disabled"),
+        ],
+        ddk_module_headers = ddk_module_headers,
+        kcflags = kcflags,
+        clang_autofdo_profile = clang_autofdo_profile,
+        generated_headers_for_module = generated_headers_for_module,
     )
 
     kernel_abi(
@@ -751,10 +281,9 @@ def _define_common_kernel(
         abi_definition_stg = abi_definition_stg,
         kmi_enforced = kmi_enforced,
         kmi_symbol_list_add_only = kmi_symbol_list_add_only,
+        deprecation = deprecation,
+        enable_add_vmlinux = _GKI_ADD_VMLINUX,
     )
-
-    if enable_interceptor:
-        return
 
     # A subset of headers in OUT_DIR that only contains scripts/. This is useful
     # for DDK headers interpolation.
@@ -789,16 +318,19 @@ def _define_common_kernel(
         kernel_build = name,
     )
 
-    kernel_images(
-        name = name + "_images",
-        kernel_build = name,
+    system_dlkm_image(
+        name = name + "_system_dlkm_image",
         kernel_modules_install = name + "_modules_install",
-        # Sync with GKI_DOWNLOAD_CONFIGS, "images"
-        build_system_dlkm = True,
-        build_system_dlkm_flatten = True,
-        system_dlkm_fs_types = ["erofs", "ext4"],
-        # Keep in sync with build.config.gki* MODULES_LIST
+        build_flatten = True,
         modules_list = gki_system_dlkm_modules,
+        fs_types = ["erofs", "ext4"],
+        internal_extra_archive_files = system_dlkm_extra_archive_files,
+    )
+
+    kernel_images_filegroup(
+        name = name + "_images",
+        srcs = [name + "_system_dlkm_image"],
+        deprecation = "Use {} instead".format(native.package_relative_label(name + "_system_dlkm_image")),
     )
 
     if build_gki_artifacts:
@@ -814,14 +346,7 @@ def _define_common_kernel(
             srcs = [],
         )
 
-    # toolchain_version from <name>
-    native.filegroup(
-        name = name + "_" + TOOLCHAIN_VERSION_FILENAME,
-        srcs = [name],
-        output_group = TOOLCHAIN_VERSION_FILENAME,
-    )
-
-    # module_staging_archive from <name>
+    # modules_staging_archive from <name>
     native.filegroup(
         name = name + "_modules_staging_archive",
         srcs = [name],
@@ -843,41 +368,65 @@ def _define_common_kernel(
     # - UAPI headers, because device-specific external kernel modules may install different
     #   headers.
     # - DDK; see _ddk_artifacts below.
-    # - toolchain_version: avoid conflict with device kernel's kernel_build() in dist dir.
     native.filegroup(
         name = name + "_additional_artifacts",
         srcs = [
             # Sync with additional_artifacts_items
             name + "_headers",
-            name + "_images",
+            name + "_system_dlkm_image",
             name + "_kmi_symbol_list",
+            name + "_raw_kmi_symbol_list",
             name + "_gki_artifacts",
         ],
     )
 
-    # Everything in name + "_dist" for the DDK.
-    # These aren't in DIST_DIR for build.sh-style builds, but necessary for driver
-    # development. Hence they are also added to kernel_*_dist so they can be downloaded.
-    # Note: This poke into details of kernel_build!
-    native.filegroup(
-        name = name + "_ddk_artifacts",
-        srcs = [
-            name + "_modules_prepare",
-            name + "_modules_staging_archive",
+    filegroup_extra_deps = [
+        name + "_unstripped_modules_archive",
+    ]
+    kernel_filegroup_declaration(
+        name = name + "_filegroup_declaration",
+        kernel_build = name,
+        extra_deps = filegroup_extra_deps,
+        images = name + "_system_dlkm_image",
+        ddk_module_headers = ddk_module_headers,
+        visibility = ["//visibility:private"],
+    )
+    target_mapping = CI_TARGET_MAPPING.get(name, {})
+    write_file(
+        name = name + "_ci_target_mapping",
+        content = [
+            json.encode_indent(target_mapping),
         ],
+        # / is needed to distinguish between variants as 16k (and avoid conflicts).
+        out = name + "/ci_target_mapping.json",
     )
 
-    dist_targets = [
+    # Everything in name + "_dist" for the DDK.
+    # These are necessary for driver development. Hence they are also added to
+    # kernel_*_dist so they can be downloaded.
+    ddk_artifacts = [
+        name + "_ci_target_mapping",
+        name + "_filegroup_declaration",
+        name + "_unstripped_modules_archive",
+    ]
+    if ddk_headers_archive:
+        ddk_artifacts.append(ddk_headers_archive)
+    native.filegroup(
+        name = name + "_ddk_artifacts",
+        srcs = ddk_artifacts,
+    )
+
+    dist_targets = (extra_dist or []) + [
         name,
         name + "_uapi_headers",
-        name + "_unstripped_modules_archive",
         name + "_additional_artifacts",
         name + "_ddk_artifacts",
         name + "_modules",
         name + "_modules_install",
-        name + "_" + TOOLCHAIN_VERSION_FILENAME,
         # BUILD_GKI_CERTIFICATION_TOOLS=1 for all kernel_build defined here.
         Label("//build/kernel:gki_certification_tools"),
+        "build.config.constants",
+        Label("//build/kernel:init_ddk_zip"),
     ]
 
     kernel_sbom(
@@ -888,22 +437,31 @@ def _define_common_kernel(
 
     dist_targets.append(name + "_sbom")
 
-    copy_to_dist_dir(
+    pkg_files(
+        name = name + "_dist_files",
+        srcs = dist_targets,
+        strip_prefix = strip_prefix.files_only(),
+        visibility = ["//visibility:private"],
+    )
+    pkg_install(
         name = name + "_dist",
-        data = dist_targets,
-        flat = True,
-        dist_dir = "out/{name}/dist".format(name = name),
-        log = "info",
+        srcs = [name + "_dist_files"],
+        destdir = "out/{name}/dist".format(name = name),
     )
 
-    kernel_abi_dist(
-        name = name + "_abi_dist",
+    kernel_abi_dist_name = name + "_abi_dist"
+    _common_kernel_abi_dist(
+        name = kernel_abi_dist_name,
         kernel_abi = name + "_abi",
-        kernel_build_add_vmlinux = True,
-        data = dist_targets,
-        flat = True,
-        dist_dir = "out_abi/{name}/dist".format(name = name),
-        log = "info",
+        dist_targets = dist_targets,
+    )
+
+    _common_kernel_abi_dist(
+        name = name + "_abi_ignore_diff_dist",
+        kernel_abi = name + "_abi",
+        dist_targets = dist_targets,
+        ignore_diff = True,
+        no_ignore_diff_target = kernel_abi_dist_name,
     )
 
     _define_common_kernels_additional_tests(
@@ -912,6 +470,9 @@ def _define_common_kernel(
         kernel_modules_install = name + "_modules_install",
         modules = (module_implicit_outs or []),
         arch = arch,
+        page_size = page_size,
+        makefile = makefile,
+        defconfig = defconfig,
     )
 
     native.test_suite(
@@ -923,26 +484,56 @@ def _define_common_kernel(
         ],
     )
 
-    kernel_compile_commands(
-        name = name + "_compile_commands",
-        deps = [name],
-    )
+# TODO(b/291918087): Delete once users have migrated to @gki_prebuilts
+# buildifier: disable=unnamed-macro
+def define_prebuilts(**kwargs):
+    """Define --use_prebuilt_gki and relevant targets.
 
-    kernel_kythe(
-        name = name + "_kythe",
-        kernel_build = name,
-        corpus = ":kernel_kythe_corpus",
-    )
+    You may set the argument `--use_prebuilt_gki` to a GKI prebuilt build number
+    on [ci.android.com](http://ci.android.com) or your custom CI host. The format is:
 
-    copy_to_dist_dir(
-        name = name + "_kythe_dist",
-        data = [
-            name + "_kythe",
-        ],
-        flat = True,
-    )
+    ```
+    bazel <command> --use_prebuilt_gki=<build_number> <targets>
+    ```
 
-def _define_prebuilts(target_configs, **kwargs):
+    For example, the following downloads GKI artifacts of build number 8077484 (assuming
+    the current package is `//common`):
+
+    ```
+    bazel build --use_prebuilt_gki=8077484 //common:kernel_aarch64_download_or_build
+    ```
+
+    If you leave out the `--use_prebuilt_gki` argument, the command is equivalent to
+    `bazel build //common:kernel_aarch64`, which builds kernel from source.
+
+    `<name>_download_or_build` targets builds `<name>` from source if the `use_prebuilt_gki`
+    is not set, and downloads artifacts of the build number from
+    [ci.android.com](http://ci.android.com) (or your custom CI host) if it is set.
+
+    - `kernel_aarch64_download_or_build`
+      - `kernel_aarch64_additional_artifacts_download_or_build`
+      - `kernel_aarch64_uapi_headers_download_or_build`
+
+    Note: If a device should build against downloaded prebuilts unconditionally, set
+    `--use_prebuilt_gki` and a fixed build number in `device.bazelrc`. For example:
+    ```
+    # device.bazelrc
+    build --use_prebuilt_gki
+    build --action_env=KLEAF_DOWNLOAD_BUILD_NUMBER_MAP="gki_prebuilts=8077484"
+    ```
+
+    This is equivalent to specifying `--use_prebuilt_gki=8077484` for all Bazel commands.
+
+    You may set `--use_signed_prebuilts` to download the signed boot images instead
+    of the unsigned one. This requires `--use_prebuilt_gki` to be set to a signed build.
+
+    Args:
+        **kwargs: common kwargs to internal targets.
+
+    Deprecated:
+        See build/kernel/kleaf/docs/ddk/workspace.md for new ways to define prebuilts.
+    """
+
     # Legacy flag for backwards compatibility
     # TODO(https://github.com/bazelbuild/bazel/issues/13463): alias to bool_flag does not
     # work. Hence we use a composite flag here.
@@ -974,55 +565,25 @@ def _define_prebuilts(target_configs, **kwargs):
 
     for name, value in CI_TARGET_MAPPING.items():
         repo_name = value["repo_name"]
-        main_target_outs = value["outs"]  # outs of target named {name}
-        gki_prebuilts_outs = value["gki_prebuilts_outs"]  # outputs of _gki_prebuilts
+        deprecate_msg = "Use @{}//{} directly".format(repo_name, name)
+        not_available_msg = "This will no longer be available. File a bug if you rely on this target."
 
-        native.filegroup(
+        native.alias(
             name = name + "_downloaded",
-            srcs = ["@{}//{}".format(repo_name, filename) for filename in main_target_outs],
-            tags = ["manual"],
-        )
-
-        native.filegroup(
-            name = name + "_module_outs_file",
-            srcs = [":" + name],
-            output_group = MODULE_OUTS_FILE_OUTPUT_GROUP,
+            actual = name + "_files_downloaded",
+            deprecation = deprecate_msg,
         )
 
         # A kernel_filegroup that:
         # - If --use_prebuilt_gki_num is set, use downloaded prebuilt of kernel_aarch64
         # - Otherwise build kernel_aarch64 from sources.
-        kernel_filegroup(
+        native.alias(
             name = name + "_download_or_build",
-            srcs = select({
-                ":use_prebuilt_gki_set": [":" + name + "_downloaded"],
-                "//conditions:default": [name],
+            actual = select({
+                ":use_prebuilt_gki_set": "@{}//{}".format(repo_name, name),
+                "//conditions:default": name,
             }),
-            deps = select({
-                ":use_prebuilt_gki_set": [
-                    name + "_ddk_artifacts_downloaded",
-                    name + "_unstripped_modules_archive_downloaded",
-                    name + "_" + TOOLCHAIN_VERSION_FILENAME + "_downloaded",
-                ],
-                "//conditions:default": [
-                    name + "_ddk_artifacts",
-                    name + "_" + TOOLCHAIN_VERSION_FILENAME,
-                    # unstripped modules come from {name} in srcs, KernelUnstrippedModulesInfo
-                ],
-            }),
-            kernel_srcs = [name + "_sources"],
-            kernel_uapi_headers = name + "_uapi_headers_download_or_build",
-            collect_unstripped_modules = _COLLECT_UNSTRIPPED_MODULES,
-            images = name + "_images_download_or_build",
-            module_outs_file = select({
-                ":use_prebuilt_gki_set": "@{}//{}{}".format(repo_name, name, MODULE_OUTS_FILE_SUFFIX),
-                "//conditions:default": ":" + name + "_module_outs_file",
-            }),
-            protected_modules_list = select({
-                ":use_prebuilt_gki_set": "@{}//{}".format(repo_name, value["protected_modules"]),
-                "//conditions:default": target_configs[name].get("protected_modules_list"),
-            }),
-            gki_artifacts = name + "_gki_artifacts_download_or_build",
+            deprecation = deprecate_msg,
             **kwargs
         )
 
@@ -1032,7 +593,8 @@ def _define_prebuilts(target_configs, **kwargs):
                 Label("//build/kernel/kleaf:use_signed_prebuilts_is_true"): [name + "_boot_img_archive_signed_downloaded"],
                 "//conditions:default": [name + "_boot_img_archive_downloaded"],
             }),
-            outs = gki_prebuilts_outs,
+            outs = [name + "_gki_prebuilts_outs_downloaded"],
+            deprecation = deprecate_msg,
         )
 
         native.filegroup(
@@ -1041,20 +603,20 @@ def _define_prebuilts(target_configs, **kwargs):
                 ":use_prebuilt_gki_set": [name + "_gki_artifacts_downloaded"],
                 "//conditions:default": [name + "_gki_artifacts"],
             }),
+            deprecation = deprecate_msg,
             **kwargs
         )
 
-        for config in GKI_DOWNLOAD_CONFIGS:
-            target_suffix = config["target_suffix"]
+        files_by_target_suffix = {}
+        for local_filename, config in value["download_configs"].items():
+            files_by_target_suffix.setdefault(config["target_suffix"], []).append(local_filename)
 
-            # outs of target named {name}_{target_suffix}
-            suffixed_target_outs = list(config.get("outs", []))
-            suffixed_target_outs += list(config.get("outs_mapping", {}).keys())
-
+        for target_suffix, files in files_by_target_suffix.items():
             native.filegroup(
                 name = name + "_" + target_suffix + "_downloaded",
-                srcs = ["@{}//{}".format(repo_name, filename) for filename in suffixed_target_outs],
+                srcs = ["@{}//{}".format(repo_name, filename) for filename in files],
                 tags = ["manual"],
+                deprecation = deprecate_msg,
             )
 
             # A filegroup that:
@@ -1066,12 +628,13 @@ def _define_prebuilts(target_configs, **kwargs):
                     ":use_prebuilt_gki_set": [":" + name + "_" + target_suffix + "_downloaded"],
                     "//conditions:default": [name + "_" + target_suffix],
                 }),
+                deprecation = deprecate_msg,
                 **kwargs
             )
 
         additional_artifacts_items = [
             name + "_headers",
-            name + "_images",
+            name + "_system_dlkm_image",
             name + "_kmi_symbol_list",
             name + "_gki_artifacts",
         ]
@@ -1079,31 +642,35 @@ def _define_prebuilts(target_configs, **kwargs):
         native.filegroup(
             name = name + "_additional_artifacts_downloaded",
             srcs = [item + "_downloaded" for item in additional_artifacts_items],
+            deprecation = not_available_msg,
         )
 
         native.filegroup(
             name = name + "_additional_artifacts_download_or_build",
             srcs = [item + "_download_or_build" for item in additional_artifacts_items],
+            deprecation = not_available_msg,
         )
 
 def _define_common_kernels_additional_tests(
         name,
         kernel_build_name,
+        makefile,
+        defconfig,
         kernel_modules_install,
         modules,
-        arch):
+        arch,
+        page_size):
     fake_modules_options = Label("//build/kernel/kleaf/artifact_tests:fake_modules_options.txt")
 
-    kernel_images(
-        name = name + "_fake_images",
+    initramfs(
+        name = name + "_fake_initramfs",
         kernel_modules_install = kernel_modules_install,
-        build_initramfs = True,
         modules_options = fake_modules_options,
     )
 
     initramfs_modules_options_test(
         name = name + "_fake",
-        kernel_images = name + "_fake_images",
+        kernel_images = name + "_fake_initramfs",
         expected_modules_options = fake_modules_options,
     )
 
@@ -1113,25 +680,69 @@ def _define_common_kernels_additional_tests(
         content = [],
     )
 
-    kernel_images(
-        name = name + "_empty_images",
+    initramfs(
+        name = name + "_empty_initramfs",
         kernel_modules_install = kernel_modules_install,
-        build_initramfs = True,
         # Not specify module_options
     )
 
     initramfs_modules_options_test(
         name = name + "_empty",
-        kernel_images = name + "_empty_images",
+        kernel_images = name + "_empty_initramfs",
         expected_modules_options = name + "_empty_modules_options",
     )
 
     device_modules_test(
         name = name + "_device_modules_test",
-        base_kernel_label = Label("{}//{}:{}".format(native.repository_name(), native.package_name(), kernel_build_name)),
+        srcs = [kernel_build_name + "_sources"],
+        base_kernel_label = native.package_relative_label(kernel_build_name),
         base_kernel_module = min(modules) if modules else None,
         arch = arch,
+        page_size = page_size,
     )
+
+    kernel_build(
+        name = name + "_test_device_kernel",
+        arch = arch,
+        page_size = page_size,
+        makefile = makefile,
+        defconfig = defconfig,
+        pre_defconfig_fragments = [Label("//build/kernel/kleaf/tests/defconfig_test:pre_defconfig_fragment")],
+        base_kernel = native.package_relative_label(kernel_build_name),
+        make_goals = ["modules"],
+        # We don't actually build the kernel_build target, so we don't care about outputs
+        outs = [],
+        testonly = True,
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    # Tests that, if the menuconfig command does not edit anything, the pre_defconfig_fragment
+    # should still stay the same.
+    pre_defconfig_fragments_menuconfig_test(
+        name = name + "_pre_defconfig_fragments_menuconfig_test",
+        kernel_build = name + "_test_device_kernel",
+        pre_defconfig_fragment = Label("//build/kernel/kleaf/tests/defconfig_test:pre_defconfig_fragment"),
+        visibility = ["//visibility:private"],
+    )
+
+    # Build ddk_examples to make sure our DDK examples are up-to-date. Note that these examples
+    # deliberately refers to //common explicitly to provide a clear example, so this build test
+    # is only included when we are building //common:kernel_aarch64.
+    extra_tests = []
+    if native.package_relative_label(kernel_build_name) == native.package_relative_label("//common:kernel_aarch64"):
+        extra_tests += [
+            Label("//build/kernel/kleaf/tests/built_with_ddk_test"),
+            Label("//build/kernel/kleaf/tests/ddk_examples"),
+            Label("//build/kernel/kleaf/tests/ddk_test:ddk_images_test_suite"),
+            Label("//build/kernel/kleaf/tests/merge_module_symvers_test"),
+        ]
+
+        # Building pKVM module with DDK is only supported if the following file exists.
+        if native.glob(["arch/arm64/kvm/hyp/nvhe/Makefile.module"]):
+            extra_tests.append(
+                Label("//build/kernel/kleaf/tests/ddk_examples:pkvm_module_test"),
+            )
 
     native.test_suite(
         name = name,
@@ -1139,142 +750,37 @@ def _define_common_kernels_additional_tests(
             name + "_empty",
             name + "_fake",
             name + "_device_modules_test",
-        ],
+            name + "_pre_defconfig_fragments_menuconfig_test",
+        ] + extra_tests,
     )
 
-def define_db845c(
+def _common_kernel_abi_dist(
         name,
-        outs,
-        build_config = None,
-        module_outs = None,
-        make_goals = None,
-        define_abi_targets = None,
-        kmi_symbol_list = None,
-        kmi_symbol_list_add_only = None,
-        module_grouping = None,
-        unstripped_modules_archive = None,
-        gki_modules_list = None,
-        dist_dir = None):
-    """Define target for db845c.
+        kernel_abi,
+        dist_targets,
+        ignore_diff = None,
+        no_ignore_diff_target = None):
+    """Defines a `kernel_abi_wrapped_dist` for a common kernel."""
 
-    Note: This is a mixed build.
+    pkg_files(
+        name = name + "_internal_files",
+        srcs = dist_targets + [kernel_abi],
+        strip_prefix = strip_prefix.files_only(),
+        visibility = ["//visibility:private"],
+    )
 
-    Requires [`define_common_kernels`](#define_common_kernels) to be called in the same package.
+    pkg_install(
+        name = name + "_internal",
+        srcs = [name + "_internal_files"],
+        destdir = "out_abi/{name}/dist".format(name = name),
+    )
 
-    **Deprecated**. Use [`kernel_build`](#kernel_build) directly.
-
-    Args:
-        name: name of target. Usually `"db845c"`.
-        build_config: See [kernel_build.build_config](#kernel_build-build_config). If `None`,
-          default to `"build.config.db845c"`.
-        outs: See [kernel_build.outs](#kernel_build-outs).
-        module_outs: See [kernel_build.module_outs](#kernel_build-module_outs). The list of
-          in-tree kernel modules.
-        make_goals: See [kernel_build.make_goals](#kernel_build-make_goals).  A list of strings
-          defining targets for the kernel build.
-        define_abi_targets: See [kernel_abi.define_abi_targets](#kernel_abi-define_abi_targets).
-        kmi_symbol_list: See [kernel_build.kmi_symbol_list](#kernel_build-kmi_symbol_list).
-        kmi_symbol_list_add_only: See [kernel_abi.kmi_symbol_list_add_only](#kernel_abi-kmi_symbol_list_add_only).
-        module_grouping: See [kernel_abi.module_grouping](#kernel_abi-module_grouping).
-        unstripped_modules_archive: See [kernel_abi.unstripped_modules_archive](#kernel_abi-unstripped_modules_archive).
-        gki_modules_list: List of gki modules to be copied to the dist directory.
-          If `None`, all gki kernel modules will be copied.
-        dist_dir: Argument to `copy_to_dist_dir`. If `None`, default is `"out/{name}/dist"`.
-
-    Deprecated:
-        Use [`kernel_build`](#kernel_build) directly.
-    """
-
-    # buildifier: disable=print
-    print("""{}//{}:{}: define_db845c is deprecated.
-
-          Use [`kernel_build`](#kernel_build) directly.
-
-          Use https://r.android.com/2634654 and its cherry-picks as a reference
-            on how to unfold the macro and use the other rules directly.
-    """.format(native.package_relative_label(name), native.package_name(), name))
-
-    if build_config == None:
-        build_config = "build.config.db845c"
-
-    if kmi_symbol_list == None:
-        kmi_symbol_list = ":android/abi_gki_aarch64_db845c" if define_abi_targets else None
-
-    if kmi_symbol_list_add_only == None:
-        kmi_symbol_list_add_only = True if define_abi_targets else None
-
-    if gki_modules_list == None:
-        gki_modules_list = [":kernel_aarch64_modules"]
-
-    if dist_dir == None:
-        dist_dir = "out/{name}/dist".format(name = name)
-
-    # Also refer to the list of ext modules for ABI monitoring targets
-    _kernel_modules = []
-
-    kernel_build(
+    # TODO(b/231647455): Clean up hard-coded name "_abi_diff_executable".
+    kernel_abi_wrapped_dist_internal(
         name = name,
-        outs = outs,
-        srcs = [":common_kernel_sources"],
-        # List of in-tree kernel modules.
-        module_outs = module_outs,
-        build_config = build_config,
-        # Enable mixed build.
-        base_kernel = ":kernel_aarch64",
-        kmi_symbol_list = kmi_symbol_list,
-        collect_unstripped_modules = _COLLECT_UNSTRIPPED_MODULES,
-        strip_modules = True,
-        make_goals = make_goals,
-    )
-
-    # enable ABI Monitoring
-    # based on the instructions here:
-    # https://android.googlesource.com/kernel/build/+/refs/heads/main/kleaf/docs/abi_device.md
-    # https://android-review.googlesource.com/c/kernel/build/+/2308912
-    kernel_abi(
-        name = name + "_abi",
-        kernel_build = name,
-        define_abi_targets = define_abi_targets,
-        kernel_modules = _kernel_modules,
-        kmi_symbol_list_add_only = kmi_symbol_list_add_only,
-        module_grouping = module_grouping,
-        unstripped_modules_archive = unstripped_modules_archive,
-    )
-
-    kernel_modules_install(
-        name = name + "_modules_install",
-        kernel_build = name,
-        # List of external modules.
-        kernel_modules = _kernel_modules,
-    )
-
-    merged_kernel_uapi_headers(
-        name = name + "_merged_kernel_uapi_headers",
-        kernel_build = name,
-        kernel_modules = _kernel_modules,
-    )
-
-    kernel_images(
-        name = name + "_images",
-        build_initramfs = True,
-        kernel_build = name,
-        kernel_modules_install = name + "_modules_install",
-    )
-
-    dist_targets = [
-        name,
-        name + "_images",
-        name + "_modules_install",
-        # Mixed build: Additional GKI artifacts.
-        ":kernel_aarch64",
-        ":kernel_aarch64_additional_artifacts",
-        name + "_merged_kernel_uapi_headers",
-    ]
-
-    copy_to_dist_dir(
-        name = name + "_dist",
-        data = dist_targets + gki_modules_list,
-        dist_dir = dist_dir,
-        flat = True,
-        log = "info",
+        dist = name + "_internal",
+        diff_stg = kernel_abi + "_diff_executable",
+        enable_add_vmlinux = _GKI_ADD_VMLINUX,
+        ignore_diff = ignore_diff,
+        no_ignore_diff_target = no_ignore_diff_target,
     )

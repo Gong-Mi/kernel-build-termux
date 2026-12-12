@@ -14,14 +14,12 @@
 
 """This test checks that device targets contains proper modules."""
 
-load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("//build/kernel/kleaf/impl:common_providers.bzl", "KernelModuleInfo")
-load("//build/kernel/kleaf/impl:hermetic_exec.bzl", "hermetic_exec_test")
 load("//build/kernel/kleaf/impl:kernel_build.bzl", "kernel_build")
 load("//build/kernel/kleaf/impl:kernel_modules_install.bzl", "kernel_modules_install")
 load("//build/kernel/kleaf/impl:utils.bzl", "kernel_utils")
 load("//build/kernel/kleaf/tests:empty_test.bzl", "empty_test")
-load(":py_test_hack.bzl", "run_py_binary_cmd")
+load("//build/kernel/kleaf/tests:hermetic_test.bzl", "hermetic_test")
 
 visibility("//build/kernel/kleaf/...")
 
@@ -48,13 +46,12 @@ def _check_signature(
         base_kernel_module,
         expect_signature,
         directory):
-    test_binary = "//build/kernel/kleaf/artifact_tests:check_module_signature"
     args = [
         "--module",
         base_kernel_module,
         "--expect_signature" if expect_signature else "--noexpect_signature",
     ]
-    data = [test_binary]
+    data = []
     if directory:
         args += [
             "--dir",
@@ -62,10 +59,10 @@ def _check_signature(
         ]
         data.append(directory)
 
-    hermetic_exec_test(
+    hermetic_test(
         name = name,
+        actual = Label("//build/kernel/kleaf/artifact_tests:check_module_signature"),
         data = data,
-        script = run_py_binary_cmd(test_binary),
         args = args,
         timeout = "short",
     )
@@ -90,49 +87,30 @@ def _check_signature_for_modules_install(
 
 def _create_one_device_modules_test(
         name,
+        srcs,
         arch,
+        page_size,
         base_kernel_label,
         base_kernel_module,
         expect_signature,
         module_outs = None):
-    # Cross compiler name is not always the same as the linux arch
-    cross_compiler_name = arch
-    if cross_compiler_name == "arm64":
-        cross_compiler_name = "aarch64"
-
-    # A minimal device's kernel_build build_config.
-    build_config_content = """
-                KERNEL_DIR="{common_package}"
-
-                . ${{ROOT_DIR}}/${{KERNEL_DIR}}/build.config.common
-                . ${{ROOT_DIR}}/${{KERNEL_DIR}}/build.config.gki
-                . ${{ROOT_DIR}}/${{KERNEL_DIR}}/build.config.{cross_compiler_name}
-
-                {set_src_arch_cmd}
-                MAKE_GOALS="modules"
-                DEFCONFIG="device_modules_test_gki_defconfig"
-                PRE_DEFCONFIG_CMDS="mkdir -p \\${{OUT_DIR}}/arch/${{SRCARCH}}/configs/ && ( cat ${{ROOT_DIR}}/${{KERNEL_DIR}}/arch/${{SRCARCH}}/configs/gki_defconfig && echo '# CONFIG_MODULE_SIG_ALL is not set' ) > \\${{OUT_DIR}}/arch/${{SRCARCH}}/configs/${{DEFCONFIG}};"
-                POST_DEFCONFIG_CMDS=""
-                """.format(
-        cross_compiler_name = cross_compiler_name,
-        common_package = base_kernel_label.package,
-        set_src_arch_cmd = kernel_utils.set_src_arch_cmd(),
-    )
-
-    write_file(
-        name = name + "_build_config",
-        content = build_config_content.split("\n"),
-        out = name + "_build_config/build.config",
-    )
+    srcarch = kernel_utils.get_src_arch(arch)
 
     kernel_build(
         name = name + "_kernel_build",
         tags = ["manual"],
+        srcs = srcs,
         arch = arch,
-        build_config = name + "_build_config",
+        page_size = page_size,
+        makefile = base_kernel_label.same_package_label("Makefile"),
+        defconfig = base_kernel_label.same_package_label("arch/{}/configs/gki_defconfig".format(srcarch)),
+        pre_defconfig_fragments = [
+            Label("//build/kernel/kleaf/impl/defconfig:signing_modules_disabled"),
+        ],
         outs = [],
         base_kernel = base_kernel_label,
         module_outs = module_outs,
+        make_goals = ["modules"],
     )
 
     kernel_modules_install(
@@ -157,20 +135,24 @@ def _create_one_device_modules_test(
 
 def device_modules_test(
         name,
+        srcs,
         base_kernel_label,
         base_kernel_module,
-        arch):
+        arch,
+        page_size):
     """Tests for device's modules.
 
     This test checks that device targets contains proper modules.
 
     Args:
         name: name of the test
+        srcs: `kernel_build.srcs`
         base_kernel_label: GKI kernel; must be a full [Label](https://bazel.build/rules/lib/Label).
         base_kernel_module: Any module from `base_kernel`. If `base_kernel`
           does not contain any in-tree modules, this should be `None`, and
           no tests will be defined.
         arch: architecture of `base_kernel`. This is either `"arm64"` or `"x86_64"`.
+        page_size: page size of `base_kernel`.
     """
 
     if not base_kernel_module:
@@ -180,7 +162,9 @@ def device_modules_test(
     tests = []
     _create_one_device_modules_test(
         name = name + "_use_gki_module",
+        srcs = srcs,
         arch = arch,
+        page_size = page_size,
         base_kernel_module = base_kernel_module,
         base_kernel_label = base_kernel_label,
         expect_signature = True,
@@ -189,7 +173,9 @@ def device_modules_test(
 
     _create_one_device_modules_test(
         name = name + "_use_device_module",
+        srcs = srcs,
         arch = arch,
+        page_size = page_size,
         base_kernel_module = base_kernel_module,
         base_kernel_label = base_kernel_label,
         expect_signature = False,

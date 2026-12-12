@@ -29,21 +29,16 @@ def _kmi_symbol_list_impl(ctx):
     tools = [ctx.executable._process_symbols]
     transitive_tools = [ctx.attr.env[KernelEnvInfo].tools]
 
-    outputs = []
     out_file = ctx.actions.declare_file("{}/abi_symbollist".format(ctx.attr.name))
-    report_file = ctx.actions.declare_file("{}/abi_symbollist.report".format(ctx.attr.name))
-    outputs = [out_file, report_file]
 
     command = ctx.attr.env[KernelEnvInfo].setup + """
         mkdir -p {out_dir}
         {process_symbols} --out-dir={out_dir} --out-file={out_file_base} \
-            --report-file={report_file_base} --in-dir="${{ROOT_DIR}}" \
-            {srcs}
+            --in-dir="${{ROOT_DIR}}" {srcs}
     """.format(
         process_symbols = ctx.executable._process_symbols.path,
         out_dir = out_file.dirname,
         out_file_base = out_file.basename,
-        report_file_base = report_file.basename,
         srcs = " ".join([f.path for f in ctx.files.srcs]),
     )
 
@@ -51,16 +46,13 @@ def _kmi_symbol_list_impl(ctx):
     ctx.actions.run_shell(
         mnemonic = "KmiSymbolList",
         inputs = depset(inputs, transitive = transitive_inputs),
-        outputs = outputs,
+        outputs = [out_file],
         tools = depset(tools, transitive = transitive_tools),
-        progress_message = "Creating abi_symbollist and report {}".format(ctx.label),
+        progress_message = "Creating abi_symbollist and report %{label}",
         command = command,
     )
 
-    return [
-        DefaultInfo(files = depset(outputs)),
-        OutputGroupInfo(abi_symbollist = depset([out_file])),
-    ]
+    return DefaultInfo(files = depset([out_file]))
 
 kmi_symbol_list = rule(
     implementation = _kmi_symbol_list_impl,

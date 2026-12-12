@@ -19,30 +19,112 @@ import pathlib
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import textwrap
-from typing import Tuple, Optional
+from typing import BinaryIO, Generator, Tuple, Optional
 
-_BAZEL_REL_PATH = "prebuilts/bazel/linux-x86_64/bazel"
-_BAZEL_JDK_REL_PATH = "prebuilts/jdk/jdk11/linux-x86"
-_BAZEL_RC_NAME = "build/kernel/kleaf/common.bazelrc"
-_BAZEL_RC_DIR = "build/kernel/kleaf/bazelrc"
-_FLAGS_BAZEL_RC = "build/kernel/kleaf/bazelrc/flags.bazelrc"
+from impl.default_host_tools import DEFAULT_HOST_TOOLS
+from kleaf_help import KleafHelpPrinter, FLAGS_BAZEL_RC
 
-_FLAG_PATTERN = re.compile(
-    r"build --flag_alias=(?P<short_name>[a-z_]+)=(?P<is_negated>no)?(?P<label>[a-zA-Z/:_-]+)$")
+_BAZEL_REL_PATH = "prebuilts/kernel-build-tools/bazel/linux-x86_64/bazel"
 
-_FLAG_COMMENT_PATTERN = re.compile(
-    r'(?P<comment>((#\s*.*)\n)*)(?P<rule>[a-z_]+)\(\s*name\s*=\s*"(?P<name>[a-zA-Z-_]+)"',
-    flags=re.MULTILINE
-)
+# Sync with the following files:
+#   kleaf/impl/kernel_build.bzl
+_QUERY_TARGETS_ARG = 'kind("kernel_build rule", //... except attr("tags", \
+    "manual", //...) except //.source_date_epoch_dir/... except //out/...)'
 
-_CONFIG_PATTERN = re.compile(
-    r"^--config=(?P<config>[a-z_]+):\s*(?P<description>.*)$"
-)
+# Sync with the following files:
+#   kleaf/impl/abi/abi_update.bzl
+#   kleaf/impl/abi/kernel_abi.bzl
+_QUERY_ABI_TARGETS_ARG = 'kind("(update_source_file|abi_update) rule", //... except attr("tags", \
+    "manual", //...) except //.source_date_epoch_dir/... except //out/...)'
+
+_REPO_BOUNDARY_FILES = ("MODULE.bazel", "REPO.bazel", "WORKSPACE.bazel", "WORKSPACE")
+
+# Tools added to PATH so actions that does not explicitly
+# use hermetic toolchain still has some level of hermeticity. This is to cover
+# actions and rules out of our control, e.g. external deps.
+# Care must be taken when adding additional tools to this list.
+# Regular actions should explicitly use hermetic toolchain whenever
+# possible.
+_ACTION_HERMETIC_TOOLS = [
+    # for `bazel test` to generate xml
+    "prebuilts/build-tools/path/linux-x86/cat",
+    # for copy_file
+    "prebuilts/build-tools/path/linux-x86/cp",
+    # for `bazel test` to generate xml
+    "prebuilts/build-tools/path/linux-x86/sed",
+    # build_test uses touch
+    "prebuilts/build-tools/path/linux-x86/touch",
+    # https://github.com/bazelbuild/bazel/issues/19355
+    "prebuilts/build-tools/path/linux-x86/python3",
+    # for rules_python toolchain resolution
+    "prebuilts/build-tools/path/linux-x86/uname",
+]
+_ACTION_EXTRA_HOST_TOOLS = [
+    # For workspace_status
+    "repo",
+    "git",
+]
+
+@dataclasses.dataclass
+class BazelWrapperException(Exception):
+    """A generic Bazel-wrapper error."""
+
+    # error message
+    message: str = ""
+
+    # exit code of the program.
+    # Default is 1, "Build failed". See https://bazel.build/run/scripts
+    code: int = 1
+
+    def __post_init__(self):
+        super().__init__(self, self.message)
 
 
-def _require_absolute_path(p: str) -> pathlib.Path:
+class BazelSubprocessException(BazelWrapperException):
+    """The internal `bazel` call fails."""
+
+    def __init__(self, code: int):
+        super().__init__(code=code)
+
+
+class UnexpectedOutputLinesException(BazelWrapperException):
+    """Unexpected output lines are found in stdout / stderr."""
+
+    def __init__(self, message: str):
+        super().__init__(message=message)
+
+
+class MultipleBazelWrapperException(BazelWrapperException):
+    """Wraps multiple BazelWrapperException into one."""
+
+    def __init__(self, errors: list[BazelWrapperException]):
+        """Wraps multiple BazelWrapperException into one.
+
+        Args:
+            errors: a list of BazelWrapperException objects.
+                Must not be empty.
+        """
+        assert errors
+
+        # Drop "unexpected lines" if exit code is non-zero.
+        bad_exit_code = any(isinstance(error, BazelSubprocessException)
+                            for error in errors)
+        unexpected_lines = any(isinstance(error, UnexpectedOutputLinesException)
+                               for error in errors)
+        if bad_exit_code and unexpected_lines:
+            errors = [error for error in errors
+                      if not isinstance(error, UnexpectedOutputLinesException)]
+
+        super().__init__(
+            message="\n".join(error.message for error in errors),
+            code=errors[0].code
+        )
+
+
+def _require_absolute_path(p: str | pathlib.Path) -> pathlib.Path:
     p = pathlib.Path(p)
     if not p.is_absolute():
         raise argparse.ArgumentTypeError("need to specify an absolute path")
@@ -63,8 +145,8 @@ def _partition(lst: list[str], index: Optional[int]) \
     return lst[:index], lst[index], lst[index + 1:]
 
 
-class BazelWrapper(object):
-    def __init__(self, root_dir: str, bazel_args: list[str], env):
+class BazelWrapper(KleafHelpPrinter):
+    def __init__(self, kleaf_repo_dir: pathlib.Path, bazel_args: list[str], env):
         """Splits arguments to the bazel binary based on the functionality.
 
         bazel [startup_options] command         [command_args] --               [target_patterns]
@@ -73,20 +155,18 @@ class BazelWrapper(object):
         See https://bazel.build/reference/command-line-reference
 
         Args:
-            root_dir: root of repository
+            kleaf_repo_dir: root of Kleaf repository.
             bazel_args: The list of arguments the user provides through command line
             env: existing environment
         """
 
-        self.root_dir = root_dir
+        # Path to repository that contains Kleaf tooling.
+        self.kleaf_repo_dir = kleaf_repo_dir
         self.env = env.copy()
 
-        self.bazel_path = self.env.get(
-            "KLEAF_BAZEL",
-            f"{self.root_dir}/prebuilts/bazel/aarch64-termux/bazel"
-            if os.path.exists(f"{self.root_dir}/prebuilts/bazel/aarch64-termux/bazel")
-            else f"{self.root_dir}/{_BAZEL_REL_PATH}"
-        )
+        self.bazel_path = self.kleaf_repo_dir / _BAZEL_REL_PATH
+
+        self.workspace_dir = self._get_workspace_dir()
 
         command_idx = None
         for idx, arg in enumerate(bazel_args):
@@ -111,8 +191,42 @@ class BazelWrapper(object):
 
         self._parse_startup_options()
         self._parse_command_args()
+        self._add_extra_startup_options()
+        self._rebuild_kleaf_help_args()
+        self._add_default_hermetic_path()
 
-    def _add_startup_option_to_parser(self, parser):
+    @classmethod
+    def _get_workspace_dir(cls):
+        """Returns Root of the top level workspace (named "@")
+
+        where WORKSPACE is located. This is not necessarily equal to
+        kleaf_repo_dir, especially when Kleaf tooling is in a submodule.
+        """
+
+        # See Bazel's implementation at:
+        # https://github.com/bazelbuild/bazel/blob/master/src/main/cpp/workspace_layout.cc
+
+        possible_workspace = pathlib.Path.cwd()
+        while possible_workspace.parent != possible_workspace: # is not root directory
+            if cls._is_workspace(possible_workspace):
+                return possible_workspace
+            possible_workspace = possible_workspace.parent
+
+        sys.stderr.write(textwrap.dedent("""\
+            ERROR: Unable to determine root of repository. See
+                https://bazel.build/external/overview#repository
+            """))
+        sys.exit(1)
+
+    @staticmethod
+    def _is_workspace(possible_workspace: pathlib.Path):
+        for boundary_file in _REPO_BOUNDARY_FILES:
+            if (possible_workspace / boundary_file).is_file():
+                return True
+        return False
+
+
+    def add_startup_option_to_parser(self, parser):
         group = parser.add_argument_group(
             title="Startup options - Wrapper flags",
             description="Startup options known by the Kleaf Bazel wrapper.",)
@@ -120,7 +234,7 @@ class BazelWrapper(object):
             "--output_root",
             metavar="PATH",
             type=_require_absolute_path,
-            default=_require_absolute_path(f"{self.root_dir}/out"),
+            default=_require_absolute_path(self.workspace_dir / "out"),
             help="Absolute path to output directory",
         )
         group.add_argument(
@@ -129,6 +243,15 @@ class BazelWrapper(object):
             type=_require_absolute_path,
             help="Passthrough flag to bazel if specified",
         )
+        group.add_argument(
+            "--stdout_stderr_regex_allowlist",
+            metavar="PATH",
+            type=_require_absolute_path,
+            help=textwrap.dedent("""\
+                If set, enforces that stdout / stderr only contains lines
+                allowed by the list of regular expressions in the file.
+                Lines prefixed with # are ignored."""
+            ))
         group.add_argument(
             "-h", "--help", action="store_true",
             help="show this help message and exit"
@@ -143,15 +266,15 @@ class BazelWrapper(object):
           existing startup_options to be fed to the Bazel binary
         """
 
-        parser = argparse.ArgumentParser(add_help=False)
-        self._add_startup_option_to_parser(parser)
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        self.add_startup_option_to_parser(parser)
 
-        self.known_startup_options, user_startup_options = parser.parse_known_args(
-            self.startup_options)
+        self.known_startup_options, self.user_startup_options = \
+            parser.parse_known_args(self.startup_options)
 
         self.absolute_out_dir = self.known_startup_options.output_root
         self.absolute_user_root = self.known_startup_options.output_user_root or \
-            f"{self.absolute_out_dir}/bazel/output_user_root"
+            self.absolute_out_dir / "bazel/output_user_root"
 
         if self.known_startup_options.help:
             self.transformed_startup_options = [
@@ -159,18 +282,15 @@ class BazelWrapper(object):
             ]
 
         if not self.known_startup_options.help:
+            javatmp = self.absolute_out_dir / "bazel/javatmp"
             self.transformed_startup_options = [
-                f"--host_jvm_args=-Djava.io.tmpdir={self.absolute_out_dir}/bazel/javatmp",
+                f"--host_jvm_args=-Djava.io.tmpdir={javatmp}",
             ]
 
-        self.transformed_startup_options += user_startup_options
+        # See _add_extra_startup_options for extra startup options
 
-        if not self.known_startup_options.help:
-            self.transformed_startup_options.append(
-                f"--output_user_root={self.absolute_user_root}")
-
-    def _add_command_args_to_parser(self, parser):
-        absolute_cache_dir = f"{self.absolute_out_dir}/cache"
+    def add_command_args_to_parser(self, parser):
+        absolute_cache_dir = self.absolute_out_dir / "cache"
         group = parser.add_argument_group(
             title="Args - Bazel wrapper flags",
             description="Args known by the Kleaf Bazel wrapper.")
@@ -179,7 +299,7 @@ class BazelWrapper(object):
         group.add_argument(
             "--use_prebuilt_gki",
             metavar="BUILD_NUMBER",
-            help="Use prebuilt GKI downloaded from ci.android.com")
+            help="Use prebuilt GKI downloaded from ci.android.com or a custom download location.")
         group.add_argument(
             "--experimental_strip_sandbox_path",
             action="store_true",
@@ -194,15 +314,50 @@ class BazelWrapper(object):
             "--make_jobs", metavar="JOBS", type=int, default=None,
             help="--jobs to Kbuild")
         group.add_argument(
+            "--make_keep_going", action="store_true", default=False,
+            help="Add --keep_going to Kbuild")
+        group.add_argument(
             "--cache_dir", metavar="PATH",
             type=_require_absolute_path,
             default=absolute_cache_dir,
             help="Cache directory for --config=local.")
         group.add_argument(
-            "--repo_manifest", metavar="<manifest.xml>",
-            help="""Absolute path to repo manifest file, generated with """
-                 """`repo manifest -r`.""",
-            type=_require_absolute_path,
+            "--repo_manifest", metavar="<repo_root>:<manifest.xml>",
+            help=textwrap.dedent("""\
+                One of the following:
+                - <REPO_MANIFEST>, an absolute path to the repo manifest file,
+                    generated with `repo manifest -r`. In this case REPO_ROOT is
+                    assumed to be the workspace root. This usage is deprecated
+                    and may be removed in the future.
+                - <REPO_ROOT>:<REPO_MANIFEST>, where REPO_ROOT is the absolute
+                    path to the repo root where `repo manifest -r` was executed.
+
+                If unspecified, REPO_ROOT is the root of the repo repository
+                determined by .repo, and REPO_MANIFEST is retrieved with
+                `repo manifest -r`.
+
+                This is used to gather the list of Git projects under the
+                workspace to get scmversion. If your workspace is not controlled
+                with `repo`, use --extra_git_project.
+                """),
+            type=self._check_repo_manifest,
+            default=(None, None),
+        )
+        group.add_argument(
+            "--extra_git_project", metavar="PATH",
+            dest="extra_git_projects", action="append",
+            help=textwrap.dedent("""\
+                Multiple uses are accumulated. Specify a Git project besides
+                the ones in `repo` or in --repo_manifest. The value should be
+                the path to the root of the Git project relative to the
+                workspace.
+
+                This is useful if you have an extra Git project not in the
+                repo manifest, but you need to stamp scmversion on the kernel
+                or kernel modules built from this directory.
+            """),
+            type=self._check_extra_git_project,
+            default=[],
         )
         group.add_argument(
             "--ignore_missing_projects",
@@ -233,6 +388,68 @@ class BazelWrapper(object):
             help="Absolute path to a custom clang toolchain",
             type=_require_absolute_path,
         )
+        group.add_argument(
+            "--incompatible_hermetic_actions",
+            dest="hermetic_actions",
+            action="store_true",
+            default=False,
+            help=textwrap.dedent("""\
+                For actions that does not explicitly use the hermetic toolchain,
+                only allow them to use a limited list of tools.
+                See build/kernel/kleaf/docs/hermeticity.md.
+            """),
+        )
+        group.add_argument(
+            "--noincompatible_hermetic_actions",
+            dest="hermetic_actions",
+            action="store_false",
+            default=False,
+            help="Equivalent to --incompatible_hermetic_actions=false",
+        )
+        group.add_argument(
+            "--source_date_epoch_fix",
+            help=textwrap.dedent("""\
+                If you are using @kleaf as a Bazel module dependency, turning
+                this on fixes an error about SOURCE_DATE_EPOCH.
+                """),
+            action="store_true",
+        )
+        group.add_argument(
+            "--nosource_date_epoch_fix",
+            help="--source_date_epoch_fix=false",
+            dest="source_date_epoch_fix",
+            action="store_false",
+        )
+
+    def _check_repo_manifest(self, value: str) \
+            -> tuple[pathlib.Path | None, pathlib.Path | None]:
+        tokens = value.split(":")
+        match len(tokens):
+            case 0: return (None, None)
+            case 1:
+                sys.stderr.write(textwrap.dedent(f"""\
+                    WARNING: --repo_manifest=<path> is deprecated. Use
+                        --repo_manifest={self.workspace_dir}:{value}
+                        to achieve the same effect.
+                    """))
+                return (self.workspace_dir, _require_absolute_path(value))
+            case 2:
+                repo_root, repo_manifest = tokens
+                return (_require_absolute_path(repo_root),
+                        _require_absolute_path(repo_manifest))
+        raise argparse.ArgumentTypeError(
+            "Must be <REPO_MANIFEST> or <REPO_ROOT>:<REPO_MANIFEST>"
+        )
+
+    def _check_extra_git_project(self, value: str) -> pathlib.Path:
+        path = pathlib.Path(value)
+        if not path.is_absolute():
+            return path
+        if path.is_relative_to(self.kleaf_repo_dir):
+            return path.relative_to(self.kleaf_repo_dir)
+        raise argparse.ArgumentTypeError(
+            f"Must be a relative path against {self.kleaf_repo_dir}",
+        )
 
     def _parse_command_args(self):
         """Parses the given list of command_args.
@@ -244,8 +461,8 @@ class BazelWrapper(object):
         - env: A dictionary containing the new environment variables for the subprocess.
         """
 
-        parser = argparse.ArgumentParser(add_help=False)
-        self._add_command_args_to_parser(parser)
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        self.add_command_args_to_parser(parser)
 
         # known_args: List of arguments known by this bazel wrapper. These
         #   are stripped from the final bazel invocation.
@@ -272,16 +489,23 @@ class BazelWrapper(object):
         if self.known_args.use_prebuilt_gki:
             self.transformed_command_args.append("--use_prebuilt_gki")
             self.transformed_command_args.append("--config=internet")
-            self.env["KLEAF_DOWNLOAD_BUILD_NUMBER_MAP"] = ",".join([
-                f"gki_prebuilts={self.known_args.use_prebuilt_gki}",
-                f"gki_prebuilts_aarch64_16k={self.known_args.use_prebuilt_gki}",
-            ])
+            self.env[
+                "KLEAF_DOWNLOAD_BUILD_NUMBER_MAP"] = f"gki_prebuilts={self.known_args.use_prebuilt_gki}"
 
         if self.known_args.make_jobs is not None:
             self.env["KLEAF_MAKE_JOBS"] = str(self.known_args.make_jobs)
 
-        if self.known_args.repo_manifest is not None:
-            self.env["KLEAF_REPO_MANIFEST"] = self.known_args.repo_manifest
+        self.env["KLEAF_MAKE_KEEP_GOING"] = "true" if self.known_args.make_keep_going else "false"
+
+        repo_root, repo_manifest = self.known_args.repo_manifest
+        self.env["KLEAF_REPO_MANIFEST"] = f"{repo_root or ''}:{repo_manifest or ''}"
+
+        if self.known_args.source_date_epoch_fix:
+            self.env["KLEAF_OUTPUT_BASE"] = self._get_output_base()
+
+        if self.known_args.extra_git_projects:
+            self.env["KLEAF_EXTRA_GIT_PROJECTS"] = ":".join(
+                str(path) for path in self.known_args.extra_git_projects)
 
         if self.known_args.ignore_missing_projects:
             self.env["KLEAF_IGNORE_MISSING_PROJECTS"] = "true"
@@ -292,35 +516,123 @@ class BazelWrapper(object):
         if self.known_args.user_clang_toolchain is not None:
             self.env["KLEAF_USER_CLANG_TOOLCHAIN_PATH"] = self.known_args.user_clang_toolchain
 
-        cache_dir_bazel_rc = f"{self.absolute_out_dir}/bazel/cache_dir.bazelrc"
-        os.makedirs(os.path.dirname(cache_dir_bazel_rc), exist_ok=True)
-        with open(cache_dir_bazel_rc, "w") as f:
-            f.write(textwrap.dedent(f"""\
-                build --//build/kernel/kleaf:cache_dir={shlex.quote(str(self.known_args.cache_dir))}
-            """))
+    def _add_extra_startup_options(self):
+        """Adds extra startup options after command args are parsed."""
+        self._handle_bazelrc()
+
+        self.transformed_startup_options += self.user_startup_options
 
         if not self.known_startup_options.help:
             self.transformed_startup_options.append(
-                f"--bazelrc={cache_dir_bazel_rc}")
+                f"--output_user_root={self.absolute_user_root}")
+
+    def _handle_bazelrc(self):
+        """Rewrite bazelrc files."""
+        if self.known_startup_options.help:
+            return
+
+        self.gen_bazelrc_dir = self.absolute_out_dir / "bazel/bazelrc"
+        os.makedirs(self.gen_bazelrc_dir, exist_ok=True)
+
+        self.transformed_startup_options += self._transform_bazelrc_files([
+            # Add support for various configs
+            # Do not sort, the order here might matter.
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/ants.bazelrc",
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/android_ci.bazelrc",
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/local.bazelrc",
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/fast.bazelrc",
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/rbe.bazelrc",
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/silent.bazelrc",
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/gbl.bazelrc",
+        ])
+
+        self.transformed_startup_options += self._transform_bazelrc_files([
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/stamp.bazelrc",
+        ])
+        stamp_extra_bazelrc = self.gen_bazelrc_dir / "stamp_extra.bazelrc"
+        with open(stamp_extra_bazelrc, "w") as f:
+            workspace_status_common_sh = self._kleaf_repo_rel() / \
+                "build/kernel/kleaf/workspace_status_common.sh"
+            workspace_status_sh = self._kleaf_repo_rel() / \
+                "build/kernel/kleaf/workspace_status.sh"
+            f.write(textwrap.dedent(f"""\
+                # By default, do not embed scmversion.
+                build --workspace_status_command={shlex.quote(str(workspace_status_common_sh))}
+                # With --config=stamp, embed scmversion.
+                build:stamp --workspace_status_command={shlex.quote(str(workspace_status_sh))}
+            """))
+        self.transformed_startup_options += self._transform_bazelrc_files([
+            stamp_extra_bazelrc,
+        ])
+
+        self.transformed_startup_options += self._transform_bazelrc_files([
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/release.bazelrc",
+            self.kleaf_repo_dir / FLAGS_BAZEL_RC,
+        ])
+
+        cache_dir_bazelrc = self.gen_bazelrc_dir / "cache_dir.bazelrc"
+        with open(cache_dir_bazelrc, "w") as f:
+            # The label //build/... will be re-written by _transform_bazelrc_files.
+            f.write(textwrap.dedent(f"""\
+                build --//build/kernel/kleaf:cache_dir={shlex.quote(str(self.known_args.cache_dir))}
+            """))
+        override_module_bazelrc = self.gen_bazelrc_dir / "override_module.bazelrc"
+        with open(override_module_bazelrc, "w") as f:
+            f.write(textwrap.dedent("""\
+                # Override modules to fake path by default.
+                # When building docs, allow to fetch from original URL.
+            """))
+            fake_module_dir = self.kleaf_repo_dir / "build/kernel/kleaf/bzlmod/fake_modules"
+            for override_module_path in fake_module_dir.glob("*/"):
+                override_module = override_module_path.name
+                if override_module_path.is_relative_to(self.workspace_dir):
+                    override_module_path = (pathlib.Path("%workspace%") /
+                        override_module_path.relative_to(self.workspace_dir))
+                f.write(textwrap.dedent(f"""\
+                    common --override_module={override_module}={override_module_path}
+                    common:docs --override_module={override_module}=
+                """))
+
+        self.transformed_startup_options += self._transform_bazelrc_files([
+            cache_dir_bazelrc,
+            override_module_bazelrc,
+        ])
+
+        if self.known_args.hermetic_actions:
+            hermetic_actions_bazelrc = (
+                self.gen_bazelrc_dir / "hermetic_actions.bazelrc")
+            hermetic_actions_bazelrc.write_text(textwrap.dedent("""\
+                build --action_env=PATH
+            """))
+            self.transformed_startup_options += self._transform_bazelrc_files([
+                hermetic_actions_bazelrc,
+            ])
+
+        self.transformed_startup_options += self._transform_bazelrc_files([
+            # Toolchains and platforms
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/hermetic_cc.bazelrc",
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/platforms.bazelrc",
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/musl_platform.bazelrc",
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/musl.bazelrc",
+            # Control Network access - with no internet by default.
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/network.bazelrc",
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/docs.bazelrc",
+            # Experimental bzlmod support
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/bzlmod.bazelrc",
+
+            # Canary goes to the end because it uses flags / configs from elsewhere.
+            self.kleaf_repo_dir / "build/kernel/kleaf/bazelrc/canary.bazelrc",
+
+            self.kleaf_repo_dir / "build/kernel/kleaf/common.bazelrc",
+        ])
 
     def _build_final_args(self) -> list[str]:
         """Builds the final arguments for the subprocess."""
         # final_args:
         # bazel [startup_options] [additional_startup_options] command [transformed_command_args] -- [target_patterns]
 
-        bazel_jdk_path = self.env.get(
-            "KLEAF_JDK",
-            f"{self.root_dir}/prebuilts/jdk/jdk11/aarch64-termux"
-            if os.path.exists(f"{self.root_dir}/prebuilts/jdk/jdk11/aarch64-termux")
-            else f"{self.root_dir}/{_BAZEL_JDK_REL_PATH}"
-        )
         final_args = [self.bazel_path] + self.transformed_startup_options
 
-        if not self.known_startup_options.help:
-            final_args += [
-                f"--server_javabase={bazel_jdk_path}",
-                f"--bazelrc={self.root_dir}/{_BAZEL_RC_NAME}",
-            ]
         if self.command is not None:
             final_args.append(self.command)
         final_args += self.transformed_command_args
@@ -337,48 +649,64 @@ class BazelWrapper(object):
 
         return final_args
 
-    def _print_kleaf_help(self):
-        parser = argparse.ArgumentParser(
-            prog="bazel",
-            add_help=False,
-            usage="bazel [<startup options>] <command> [<args>] [--] [<target patterns>]",
-            formatter_class=argparse.RawTextHelpFormatter,
-        )
+    def _get_output_base(self) -> str:
+        """Returns $(bazel info output_base)"""
 
-        parser.add_argument_group(
-            title="Startup options",
-            description=textwrap.dedent("""\
-                Consists of "Wrapper flags" and "Native flags".
-                """))
-        self._add_startup_option_to_parser(parser)
-        parser.add_argument_group(
-            title="Startup options - Native flags",
-            description="$ bazel help startup_options")
+        return subprocess.check_output(
+            [sys.executable, __file__, self.kleaf_repo_dir] +
+            self.startup_options +
+            ["info", "output_base"], text=True).strip()
 
-        parser.add_argument_group(
-            title="Command",
-            description="""$ bazel help""",
-        )
+    def _transform_bazelrc_files(self, bazelrc_files: list[pathlib.Path]) -> list[str]:
+        """Given a list of bazelrc files, return startup options."""
+        startup_options = []
+        for old_path in bazelrc_files:
+            new_path = self._rewrite_bazelrc_file(old_path)
+            startup_options.append(f"--bazelrc={new_path}")
+        return startup_options
 
-        self._add_command_args_to_parser(parser)
-        bazelrc_parser = FlagsBazelrcParser(
-            f"{self.root_dir}/{_FLAGS_BAZEL_RC}")
-        bazelrc_parser.add_to(parser, root_dir=self.root_dir)
+    def _rewrite_bazelrc_file(self, old_path: pathlib.Path) -> pathlib.Path:
+        """Given a bazelrc file, rewrite and return the path."""
+        if self._kleaf_repository_is_top_workspace():
+            # common case; Kleaf tooling is in main Bazel workspace
+            return old_path
+        with open(old_path) as old_file:
+            content = old_file.read()
 
-        config_group = parser.add_argument_group(
-            title="Args - configs"
-        )
-        for f in os.listdir(f"{self.root_dir}/{_BAZEL_RC_DIR}"):
-            bazelrc_parser = ConfigBazelrcParser(
-                f"{self.root_dir}/{_BAZEL_RC_DIR}/{f}")
-            bazelrc_parser.add_to(config_group, root_dir=self.root_dir)
+        # Rewrite //build to @<kleaf_repo_name>//build
+        content = content.replace(
+            "//build", f"{self._kleaf_repo_name()}//build")
 
-        parser.add_argument_group(
-            title="Target patterns",
-            description="$ bazel help target-syntax"
-        )
+        new_path = self.gen_bazelrc_dir / old_path.name
+        os.makedirs(new_path.parent, exist_ok=True)
+        with open(new_path, "w") as new_file:
+            new_file.write(content)
+        return new_path
 
-        parser.print_help()
+    def _kleaf_repository_is_top_workspace(self):
+        """Returns true if the Kleaf repository is the top-level workspace @."""
+        return self.workspace_dir == self.kleaf_repo_dir
+
+    def _kleaf_repo_name(self):
+        """Returns the name to the Kleaf repository."""
+        if self._kleaf_repository_is_top_workspace():
+            return "@"
+        # The main repository must refer to the Kleaf repository as @kleaf.
+        # TODO(b/276493276): Once we completely migrate to bzlmod, labels
+        # in bazelrc may be referred to as @kleaf//, then _rewrite_bazelrc_file
+        # may be deleted.
+        return f"@kleaf"
+
+    def _kleaf_repo_rel(self):
+        """Return root of the Kleaf repository relative to the top-level workspace.
+
+        If the root of the Kleaf repository is not relative to the top-level workspace,
+        return the absolute path as-is.
+        """
+        kleaf_repo_rel = self.kleaf_repo_dir
+        if kleaf_repo_rel.is_relative_to(self.workspace_dir):
+            kleaf_repo_rel = kleaf_repo_rel.relative_to(self.workspace_dir)
+        return kleaf_repo_rel
 
     def _print_help(self):
         print("===============================")
@@ -388,7 +716,7 @@ class BazelWrapper(object):
 
         if show_kleaf_help_menu:
             print("Kleaf help menu:")
-            self._print_kleaf_help()
+            self.print_kleaf_help(self.kleaf_repo_dir)
         else:
             print("Kleaf help menu:")
             print("  $ bazel help kleaf")
@@ -403,207 +731,237 @@ class BazelWrapper(object):
         else:
             print("Native bazel help menu:")
 
-    def run(self):
+    # Handle queries of kernel_build and kernel_abi_update targets.
+    def _rebuild_kleaf_help_args(self):
+        show_kleaf_targets = self.command == "help" and self.transformed_command_args and \
+            self.transformed_command_args[0] == "kleaf" and \
+            len(self.transformed_command_args) > 1 and \
+            (self.transformed_command_args[1] in [
+             "targets", "abi-targets", "abi_targets"])
+
+        if not show_kleaf_targets:
+            return
+
+        # Transform the command to a query
+        self.command = "query"
+        _kleaf_help_command = self.transformed_command_args[1]
+        # Inform about the ignored arguments if any.
+        _ignored_args = self.transformed_command_args[2:]
+        if _ignored_args:
+            print("INFO: Ignoring arguments:", _ignored_args)
+        # Suppress errors from malformed packages. e.g. clang packages with
+        #   Soong dependencies, //external packages, etc.
+        self.transformed_command_args = [
+            "--keep_going",
+            "--ui_event_filters=-error",
+            "--noshow_progress"
+        ]
+        if _kleaf_help_command == "targets":
+            print("Kleaf available targets:")
+            self.transformed_command_args.append(_QUERY_TARGETS_ARG)
+        else:
+            print("Kleaf ABI update available targets:")
+            self.transformed_command_args.append(_QUERY_ABI_TARGETS_ARG)
+
+    def _add_default_hermetic_path(self):
+        self.gen_default_hermetic_path_dir = (
+            self.absolute_out_dir / "bazel/default_hermetic_path")
+        if not self.known_args.hermetic_actions:
+            return
+        self.gen_default_hermetic_path_dir.mkdir(parents=True, exist_ok=True)
+
+        host_tools = DEFAULT_HOST_TOOLS + _ACTION_EXTRA_HOST_TOOLS
+        all_tools = set()
+        for tool in host_tools:
+            dst_path = self.gen_default_hermetic_path_dir / tool
+            all_tools.add(dst_path)
+            src_path = shutil.which(tool)
+            if src_path:
+                src_path = pathlib.Path(src_path).resolve()
+                if dst_path.is_symlink() and dst_path.resolve() == src_path:
+                    continue
+            # Delete broken symlinks or symlinks that is not correct
+            # We could use dst_path.exists(follow_symlinks=False) once updated
+            # to 3.12
+            if dst_path.is_symlink() or dst_path.exists():
+                dst_path.unlink()
+            if src_path:
+                dst_path.symlink_to(src_path)
+                continue
+            dst_path.write_text(textwrap.dedent(f"""\
+                #!/bin/sh
+                echo "ERROR:Tool {tool} not found on host" >&2
+                exit 1
+            """))
+            dst_path.chmod(0o755)
+
+        for tool in _ACTION_HERMETIC_TOOLS:
+            tool = pathlib.Path(tool)
+            dst_path = self.gen_default_hermetic_path_dir / tool.name
+            all_tools.add(dst_path)
+            if dst_path.exists():
+                continue
+            src_path = self.kleaf_repo_dir / tool
+            dst_path.symlink_to(src_path)
+
+        for file in self.gen_default_hermetic_path_dir.iterdir():
+            if file not in all_tools:
+                file.unlink()
+
+        # TODO(b/228105413): Drop provided $PATH after allow list is settled.
+        self.env["PATH"] = str(self.gen_default_hermetic_path_dir)
+
+    def run(self) -> int:
+        """Runs the wrapper.
+
+        Returns:
+            exit code"""
         final_args = self._build_final_args()
 
         if self.known_startup_options.help or self.command == "help":
             self._print_help()
 
-        if self.known_args.strip_execroot:
-            import asyncio
-            import re
-            if self.absolute_user_root.is_relative_to(self.absolute_out_dir):
-                filter_regex = re.compile(
-                    self.absolute_out_dir + r"/\S+?/execroot/__main__/")
-            else:
-                filter_regex = re.compile(
-                    f"{self.absolute_user_root}" + r"/\S+?/execroot/__main__/")
-            asyncio.run(run(final_args, self.env, filter_regex))
-        else:
+        if not self._should_run_as_subprocess():
             os.execve(path=self.bazel_path, argv=final_args, env=self.env)
+            assert False, "os.execve should not return"
+
+        output_mutator = OutputMutator(
+            filter_regex=self._get_output_filter_regex(),
+            regex_allowlist_path=
+                self.known_startup_options.stdout_stderr_regex_allowlist,
+        )
+
+        import asyncio
+        try:
+            asyncio.run(run(
+                command=final_args,
+                env=self.env,
+                output_mutator=output_mutator,
+                epilog_coroutine=self._get_epilog_coroutine(),
+            ))
+        except BazelWrapperException as exception:
+            if exception.message:
+                print(exception.message, file=sys.stderr)
+            return exception.code
+
+        return 0
 
 
-class BazelrcSection(object):
-    def __init__(self):
-        self.comments: list[str] = []
+    def _should_run_as_subprocess(self):
+        """Returns whether to run bazel command as subprocess"""
+        return any([
+            self.known_args.strip_execroot,
+            self.command == "clean",
+            (self.known_startup_options.stdout_stderr_regex_allowlist
+                is not None),
+        ])
 
-    def add_comment(self, comment_line: str):
-        self.comments.append(comment_line)
-
-    def handle_line(self, line):
-        pass
-
-    def add_to(self, parser_or_group, root_dir: str):
-        raise NotImplementedError
-
-
-class BazelrcParser(object):
-    def __init__(self, path: pathlib.Path):
-        with open(path) as f:
-            cur_section = self.new_section()
-            self.sections = [cur_section]
-            for line in f:
-                line = line.strip()
-                if not line:
-                    cur_section = self.new_section()
-                    self.sections.append(cur_section)
-                    continue
-                if line.startswith("#"):
-                    cur_section.add_comment(line.removeprefix("#").strip())
-                else:
-                    cur_section.handle_line(line)
-
-    def new_section(self) -> BazelrcSection:
-        raise NotImplementedError
-
-    def add_to(self, parser_or_group, root_dir: str):
-        parser_or_group.add_argument_group("Args - Kleaf flags")
-
-        for section in self.sections:
-            section.add_to(parser_or_group, root_dir=root_dir)
-
-
-@dataclasses.dataclass
-class FlagAlias(object):
-    short_name: str
-    label: str
-    is_negated: bool
-
-    _build_file_cache = {}
-
-    def read_flag_comment(self, root_dir: str):
-        # TODO(b/256052600): Use buildozer
-        build_file_rel = self.label.removeprefix('//')
-        build_file_rel = build_file_rel[:build_file_rel.index(":")]
-        label_name = self.label[self.label.index(":") + 1:]
-        build_file = f"{root_dir}/{build_file_rel}/BUILD.bazel"
-
-        self._rule = None
-        self._description = ""
-
-        if build_file not in FlagAlias._build_file_cache:
-            with open(build_file) as f:
-                FlagAlias._build_file_cache[build_file] = {}
-                for mo in _FLAG_COMMENT_PATTERN.finditer(f.read()):
-                    FlagAlias._build_file_cache[build_file][mo.group("name")] = {
-                        "rule": mo.group("rule"),
-                        "comment": mo.group("comment"),
-                    }
-
-        parsed_build_file = FlagAlias._build_file_cache[build_file]
-        if label_name in parsed_build_file:
-            self._rule = parsed_build_file[label_name]["rule"]
-            comment = parsed_build_file[label_name]["comment"]
-            if self.is_negated:
-                self._description = "Negates the following flag: \n"
-            else:
-                self._description = ""
-            self._description += "\n".join(
-                line.removeprefix("#").strip() for line in comment.split("\n")
-            )
-
-    def add_to_group(self, group, root_dir: str):
-        self.read_flag_comment(root_dir=root_dir)
-
-        kwargs = {
-            "help": self._description,
-        }
-        if self._rule == "bool_flag":
-            kwargs["action"] = "store_true"
-        elif self._rule == "label_flag":
-            kwargs["metavar"] = "LABEL"
+    def _get_output_filter_regex(self):
+        """Returns regex to filter output / stderr lines"""
+        if not self.known_args.strip_execroot:
+            return None
+        if self.absolute_user_root.is_relative_to(self.absolute_out_dir):
+            prefix = str(self.absolute_out_dir)
         else:
-            kwargs["metavar"] = "VAL"
+            prefix = str(self.absolute_user_root)
 
-        group.add_argument(
-            f"--{self.short_name}",
-            **kwargs
-        )
+        return re.compile(prefix + r"/\S+?/execroot/__main__/")
 
+    def _get_epilog_coroutine(self):
+        """Returns epilog coroutine after bazel command finishes"""
+        if self.command != "clean":
+            return None
+        return self.remove_gen_dirs()
 
-class FlagsSection(BazelrcSection):
-    def __init__(self):
-        super().__init__()
-        self.flags: list[FlagAlias] = []
-
-    def handle_line(self, line):
-        mo = _FLAG_PATTERN.match(line)
-        if not mo:
-            return
-        self.flags.append(FlagAlias(
-            short_name=mo.group("short_name"),
-            is_negated=mo.group("is_negated") == "no",
-            label=mo.group("label")
-        ))
-
-    def add_to(self, parser: argparse.ArgumentParser, root_dir: str):
-        if not self.flags:
-            # Skip for license header
-            return
-
-        title = None
-        description = None
-        if self.comments:
-            title = self.comments[0]
-            if len(self.comments) > 1:
-                description = "\n".join(self.comments[1:])
-
-        title = "Args - " + title
-
-        group = parser.add_argument_group(
-            title=title,
-            description=description,
-        )
-
-        for alias in self.flags:
-            try:
-                alias.add_to_group(group, root_dir=root_dir)
-            except argparse.ArgumentError:
-                # For flags like --use_prebuilt_gki, its help is already printed by the wrapper.
-                # Skip them.
-                pass
+    async def remove_gen_dirs(self):
+        sys.stderr.write("INFO: Deleting generated directories.\n")
+        shutil.rmtree(self.gen_bazelrc_dir, ignore_errors=True)
+        shutil.rmtree(self.gen_default_hermetic_path_dir, ignore_errors=True)
 
 
-class FlagsBazelrcParser(BazelrcParser):
-    def new_section(self):
-        return FlagsSection()
+class OutputMutator:
+    """Helper class to filter and mutate an output stream."""
+    def __init__(
+            self,
+            filter_regex: re.Pattern | None,
+            regex_allowlist_path: pathlib.Path | None,
+        ):
+        self._regex_allowlist_path = regex_allowlist_path
+        self._regex_allowlist = []
+        self._filter_regex = filter_regex
+
+        if regex_allowlist_path:
+            with open(regex_allowlist_path, encoding="utf-8") as file:
+                self._regex_allowlist = list(self._parse_regex_lines(file))
+
+    def _parse_regex_lines(self, lines) -> \
+            Generator[re.Pattern, None, None]:
+        """Parses lines from stdout_stderr_regex_allowlist file."""
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("#"):
+                continue
+            yield re.compile(line)
+
+    async def mutate_stream(
+        self,
+        input_stream: BinaryIO,
+        output_stream: BinaryIO,
+        stream_name: str,
+    ):
+        """Pipes input to output, optionally mutating lines.
+
+        If filter_regex is None, don't filter lines.
+
+        If regex_allowlist is not empty, require each line to be matching at
+            least one regex in regex_allowlist.
+        """
+        unexpected_line_count = 0
+        first_unexpected_line = None
+
+        while not input_stream.at_eof():
+            output = await input_stream.readline()
+            if self._filter_regex or self._regex_allowlist:
+                output_decoded = output.decode()
+                if self._filter_regex:
+                    output_decoded = re.sub(
+                        self._filter_regex, "", output_decoded)
+                if self._regex_allowlist:
+                    if not any(regex.match(output_decoded)
+                               for regex in self._regex_allowlist):
+                        unexpected_line_count += 1
+                        if first_unexpected_line is None:
+                            first_unexpected_line = output_decoded
+                output = output_decoded.encode()
+            output_stream.buffer.write(output)
+            output_stream.flush()
+
+        if unexpected_line_count:
+            raise UnexpectedOutputLinesException(textwrap.dedent(f"""\
+                ERROR: Found {unexpected_line_count} unexpected lines \
+in {stream_name}, the first one is:
+                    {textwrap.shorten(first_unexpected_line, 76)}
+                If you believe this is a legitimate output, add it to the \
+allowlist:
+                    {self._regex_allowlist_path}"""))
 
 
-class ConfigSection(BazelrcSection):
-    def add_to(self, group, root_dir: str):
-        if not self.comments:
-            return
-        mo = _CONFIG_PATTERN.match(self.comments[0])
-        if not mo:
-            return
-
-        config = mo.group("config")
-        description_first_line = mo.group("description").strip()
-        description = []
-        if description_first_line:
-            description.append(description_first_line)
-        description += self.comments[1:]
-        description = "\n".join(description)
-        group.add_argument(f"--config={config}",
-                            help=description,
-                            action="store_true")
+async def _wait_for_subprocess(process):
+    """Wraps process.wait() and raises if exit code is non-zero."""
+    return_code = await process.wait()
+    if return_code != 0:
+        raise BazelSubprocessException(code=return_code)
 
 
-class ConfigBazelrcParser(BazelrcParser):
-    def new_section(self):
-        return ConfigSection()
+async def run(command, env, epilog_coroutine, output_mutator):
+    """Runs command with env asynchronously.
 
+    Outputs are mutated with output_mutator.
 
-async def output_filter(input_stream, output_stream, filter_regex):
-    import re
-    while not input_stream.at_eof():
-        output = await input_stream.readline()
-        output = re.sub(filter_regex, "", output.decode())
-        output_stream.buffer.write(output.encode())
-        output_stream.flush()
-
-
-async def run(command, env, filter_regex):
+    At the end, run the coroutine epilog_coroutine if it is not None.
+    """
     import asyncio
     process = await asyncio.create_subprocess_exec(
         *command,
@@ -612,13 +970,45 @@ async def run(command, env, filter_regex):
         env=env,
     )
 
-    await asyncio.gather(
-        output_filter(process.stderr, sys.stderr, filter_regex),
-        output_filter(process.stdout, sys.stdout, filter_regex),
-    )
-    await process.wait()
+    stderr_coroutine = output_mutator.mutate_stream(
+            input_stream=process.stderr,
+            output_stream=sys.stderr,
+            stream_name="stderr")
+    stdout_coroutine = output_mutator.mutate_stream(
+            input_stream=process.stdout,
+            output_stream=sys.stdout,
+            stream_name="stdout")
 
+    # Wait for the process and stdout/stderr filters concurrently.
+    coroutines = [
+        stderr_coroutine,
+        stdout_coroutine,
+        _wait_for_subprocess(process),
+    ]
+    tasks = [asyncio.Task(coroutine) for coroutine in coroutines]
+    done, _ = await asyncio.wait(tasks, return_when=asyncio.ALL_COMPLETED)
+    exceptions = [task.exception() for task in done if task.exception()]
+
+    # epilog_coroutine needs to run after process finishes, so it cannot
+    # be in the coroutines list.
+    if epilog_coroutine:
+        try:
+            await epilog_coroutine
+        except BazelWrapperException as exception:
+            exceptions.append(exception)
+
+    match len(exceptions):
+        case 0: pass
+        case 1: raise exceptions[0]
+        case _: raise MultipleBazelWrapperException(exceptions)
+
+def _bazel_wrapper_main():
+    # <kleaf_repo_dir>/build/kernel/kleaf/bazel.py
+    kleaf_repo_dir = (
+        pathlib.Path(__file__).resolve().parent.parent.parent.parent)
+    return BazelWrapper(kleaf_repo_dir=kleaf_repo_dir,
+                        bazel_args=sys.argv[1:],
+                        env=os.environ).run()
 
 if __name__ == "__main__":
-    BazelWrapper(root_dir=sys.argv[1],
-                 bazel_args=sys.argv[2:], env=os.environ).run()
+    sys.exit(_bazel_wrapper_main())

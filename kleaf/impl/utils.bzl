@@ -18,22 +18,24 @@ Utilities for kleaf.
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@bazel_skylib//lib:sets.bzl", "sets")
+load("@bazel_skylib//lib:shell.bzl", "shell")
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load(
     ":common_providers.bzl",
     "DdkConfigInfo",
+    "DdkHeadersInfo",
+    "DdkLibraryInfo",
     "DdkSubmoduleInfo",
     "KernelBuildExtModuleInfo",
-    "KernelBuildInfo",
-    "KernelEnvAndOutputsInfo",
     "KernelImagesInfo",
     "KernelModuleDepInfo",
     "KernelModuleInfo",
     "KernelModuleKernelBuildInfo",
     "KernelModuleSetupInfo",
+    "KernelSerializedEnvInfo",
     "ModuleSymversInfo",
+    "WrittenDepsetInfo",
 )
-load(":ddk/ddk_headers.bzl", "DdkHeadersInfo")
 
 visibility("//build/kernel/kleaf/...")
 
@@ -98,6 +100,24 @@ def find_files(files, suffix = None):
             result.append(file)
     return result
 
+def _package_bin_dir(ctx):
+    """Return the directory for output files in this package.
+
+    This is similar to
+
+    ```
+    dirname(ctx.actions.declare_directory("x"))
+    ```
+
+    ... but not actually declare any directory, so there's no `File` object
+    and no need to add it to the list of outputs of an action.
+    """
+    return paths.join(
+        ctx.bin_dir.path,
+        ctx.label.workspace_root,
+        ctx.label.package,
+    )
+
 def _intermediates_dir(ctx):
     """Return a good directory for intermediates.
 
@@ -118,8 +138,7 @@ def _intermediates_dir(ctx):
     a previous build may remain and affect a later build. Use with caution.
     """
     return paths.join(
-        ctx.bin_dir.path,
-        paths.dirname(ctx.build_file_path),
+        _package_bin_dir(ctx),
         ctx.attr.name + "_intermediates",
     )
 
@@ -172,40 +191,149 @@ def _get_check_sandbox_cmd():
            fi
     """
 
-def _write_depset(ctx, d, out):
+def _write_short_depset_arg(file):
+    return file.short_path
+
+def _write_depset_impl(subrule_ctx, d, out, *, _write_depset):
     """Writes a depset to a file.
 
     Requires `_write_depset` in attrs.
 
     Args:
-        ctx: ctx
+        subrule_ctx: subrule_ctx
         d: the depset
         out: name of the output file
+        _write_depset: the script to write a depset
     Returns:
         A struct with the following fields:
         - depset_file: the declared output file.
-        - depset: a depset that contains `d` and `depset_file`
+        - depset_short_file: the declared output file, prefixed with short_ and
+            containing the short paths for `bazel run` environment.
+        - depset: a depset that contains `d`, `depset_file`, and `depset_short_file`
     """
-    out_file = ctx.actions.declare_file("{}/{}".format(ctx.attr.name, out))
+    out_file = subrule_ctx.actions.declare_file("{}/{}".format(subrule_ctx.label.name, out))
 
-    args = ctx.actions.args()
+    args = subrule_ctx.actions.args()
     args.add(out_file)
     args.add_all(d)
-    ctx.actions.run(
-        executable = ctx.executable._write_depset,
+    subrule_ctx.actions.run(
+        executable = _write_depset,
         arguments = [args],
         outputs = [out_file],
         mnemonic = "WriteDepset",
-        progress_message = "Dumping depset to {}: {}".format(out, ctx.label),
+        progress_message = "Dumping depset to {} %{{label}}".format(out),
     )
-    return struct(
+
+    short_file = subrule_ctx.actions.declare_file("{}/short_{}".format(subrule_ctx.label.name, out))
+
+    args = subrule_ctx.actions.args()
+    args.add(short_file)
+    args.add_all(d, map_each = _write_short_depset_arg)
+    subrule_ctx.actions.run(
+        executable = _write_depset,
+        arguments = [args],
+        outputs = [short_file],
+        mnemonic = "WriteDepsetShort",
+        progress_message = "Dumping depset to {} %{{label}}".format(out),
+    )
+
+    return WrittenDepsetInfo(
         depset_file = out_file,
-        depset = depset([out_file], transitive = [d]),
+        depset_short_file = short_file,
+        depset = depset([out_file, short_file], transitive = [d]),
+        original_depset = d,
     )
+
+_write_depset = subrule(
+    implementation = _write_depset_impl,
+    attrs = {
+        "_write_depset": attr.label(
+            default = ":write_depset",
+            executable = True,
+            cfg = "exec",
+        ),
+    },
+)
+
+def _optional_path(file):
+    """If file is None, return empty string. Otherwise return its path."""
+    if file == None:
+        return ""
+    return file.path
+
+def _optional_short_path(file):
+    """If file is None, return empty string. Otherwise return its short path."""
+    if file == None:
+        return ""
+    return file.short_path
+
+def _optional_single_path(files, what = None):
+    """If files is empty, return empty string.
+
+    If more than one file, error.
+    Otherwise return its path.
+    """
+    file = _optional_file(files, what = what)
+    if not file:
+        return ""
+    return file.path
+
+def _optional_file(files, what = None):
+    """If files is empty, return None.
+
+    If more than one file, error.
+    Otherwise return the file.
+    """
+    if not files:
+        return None
+    if len(files) > 1:
+        fail("{}: expected a single file!".format(what or ""))
+    return files[0]
+
+def _single_file(files, what = None):
+    """Retrieves the only file in the list. If the list length is not 1, error."""
+    if len(files) != 1:
+        fail("{}: expected a single file!".format(what or ""))
+    return files[0]
+
+def _depset_equal(x, y):
+    """Checks if two depsets are equal.
+
+    Slightly faster than x.to_list() == y.to_list() in some special cases.
+    """
+
+    if x == y:
+        return True
+    if not x:
+        return not y
+    if not y:
+        return False
+    return x.to_list() == y.to_list()
+
+# Intentionally use a non-None default argument here to be consistent with depset()'s
+# constructor function.
+def _combine_depset(x, y, order = "default"):
+    """Combines two depsets.
+
+    This may return x or y directly if the other one is empty. This is so that depset_equal() can
+    take advantage of the easy paths.
+
+    Args:
+        x: the first depset
+        y: the second depset
+        order: If a depset is formed, the order to be used. This should be consistent with
+            the order in x and y.
+    """
+    if not x:
+        return y
+    if not y:
+        return x
+    return depset(transitive = [x, y], order = order)
 
 # Utilities that applies to all Bazel stuff in general. These functions are
 # not Kleaf specific.
 utils = struct(
+    package_bin_dir = _package_bin_dir,
     intermediates_dir = _intermediates_dir,
     reverse_dict = _reverse_dict,
     getoptattr = _getoptattr,
@@ -217,6 +345,13 @@ utils = struct(
     hash_hex = _hash_hex,
     get_check_sandbox_cmd = _get_check_sandbox_cmd,
     write_depset = _write_depset,
+    optional_path = _optional_path,
+    optional_short_path = _optional_short_path,
+    optional_single_path = _optional_single_path,
+    optional_file = _optional_file,
+    single_file = _single_file,
+    depset_equal = _depset_equal,
+    combine_depset = _combine_depset,
 )
 
 def _filter_module_srcs(files):
@@ -256,6 +391,20 @@ def _transform_kernel_build_outs(name, what, outs):
     else:
         fail("{}: Invalid type for {}: {}".format(name, what, type(outs)))
 
+def _get_kernel_build_infos(kernel_modules):
+    """Get kernel_build_infos from kernel_modules.
+
+    Return the first kernel_build_infos found in kernel_modules. This does not guarantee that all
+    kernel_modules have the same kernel_build, if needed, call `kernel_utils.check_kernel_build`.
+
+    Args:
+        kernel_modules: list of `kernel_module` or `kernel_module_group`.
+    """
+    for kernel_module in kernel_modules:
+        if kernel_module[KernelModuleInfo].kernel_build_infos != None:
+            return kernel_module[KernelModuleInfo].kernel_build_infos
+    return None
+
 def _check_kernel_build(kernel_module_infos, kernel_build_label, this_label):
     """Check that kernel_modules have the same kernel_build as the given one.
 
@@ -266,6 +415,9 @@ def _check_kernel_build(kernel_module_infos, kernel_build_label, this_label):
     """
 
     for kernel_module_info in kernel_module_infos:
+        if kernel_module_info.kernel_build_infos == None:
+            continue
+
         if kernel_build_label == None:
             kernel_build_label = kernel_module_info.kernel_build_infos.label
             continue
@@ -294,9 +446,10 @@ def _create_kernel_module_kernel_build_info(kernel_build):
     return KernelModuleKernelBuildInfo(
         label = kernel_build.label,
         ext_module_info = kernel_build[KernelBuildExtModuleInfo],
-        env_and_outputs_info = kernel_build[KernelEnvAndOutputsInfo],
-        kernel_build_info = kernel_build[KernelBuildInfo],
-        images_info = kernel_build[KernelImagesInfo],
+        # TODO(b/308492731): Implement the following for kernel_filegroup
+        #   in order to build images
+        serialized_env_info = kernel_build[KernelSerializedEnvInfo] if KernelSerializedEnvInfo in kernel_build else None,
+        images_info = kernel_build[KernelImagesInfo] if KernelImagesInfo in kernel_build else None,
     )
 
 def _local_exec_requirements(ctx):
@@ -322,6 +475,7 @@ def _split_kernel_module_deps(deps, this_label):
     submodule_deps = []
     module_symvers_deps = []
     ddk_config_deps = []
+    ddk_library_deps = []
     for dep in deps:
         is_valid_dep = False
         if DdkHeadersInfo in dep:
@@ -339,6 +493,9 @@ def _split_kernel_module_deps(deps, this_label):
         if DdkConfigInfo in dep:
             ddk_config_deps.append(dep)
             is_valid_dep = True
+        if DdkLibraryInfo in dep:
+            ddk_library_deps.append(dep)
+            is_valid_dep = True
         if not is_valid_dep:
             fail("{}: {} is not a valid item in deps. Only kernel_module, ddk_module, ddk_headers, ddk_submodule are accepted.".format(this_label, dep.label))
     return struct(
@@ -347,6 +504,7 @@ def _split_kernel_module_deps(deps, this_label):
         submodules = submodule_deps,
         module_symvers_deps = module_symvers_deps,
         ddk_configs = ddk_config_deps,
+        ddk_library_deps = ddk_library_deps,
     )
 
 def _create_kernel_module_dep_info(kernel_module):
@@ -393,15 +551,80 @@ def _set_src_arch_cmd():
         if [[ ${ARCH} == "parisc64" ]]; then
                SRCARCH=parisc
         fi
+        # Additional ARCH settings for riscv
+        if [[ ${ARCH} == "riscv64" ]]; then
+               SRCARCH=riscv
+        fi
     """
+
+def _get_src_arch(arch):
+    """Get SRCARCH from kernel_build.arch."""
+    if arch in ("i386", "x86_64"):
+        return "x86"
+    if arch in ("sparc32", "sparc64"):
+        return "sparc"
+    if arch == "parisc64":
+        return "parisc"
+    if arch == "riscv64":
+        return "riscv"
+    return arch
+
+def _eval_restore_out_dir_cmd():
+    """Returns a command that evaluates `KLEAF_RESTORE_OUT_DIR_CMD`.
+
+    `KLEAF_RESTORE_OUT_DIR_CMD` should be set beforehand to a command line
+    that restores the value of `OUT_DIR`. The variable is set by
+    `kernel_utils.setup_serialized_env_cmd`.
+    """
+    return """
+        if [[ -z "${KLEAF_RESTORE_OUT_DIR_CMD}" ]]; then
+            echo "ERROR: FATAL: KLEAF_RESTORE_OUT_DIR_CMD is not defined!" >&2
+            exit 1
+        fi
+        eval "${KLEAF_RESTORE_OUT_DIR_CMD}"
+    """
+
+def _setup_serialized_env_cmd(serialized_env_info, restore_out_dir_cmd):
+    """Returns a command that sets up `KernelSerializedEnvInfo`.
+
+    The provided command line has a shebang at the first line, so in most cases when
+    setup_serialized_env_cmd is at the beginning, the user doesn't have to add a shebang. However,
+    if setup_serialized_env_cmd is not at the beginning of a script or a command line, the user
+    should manually add the shebang if necessary.
+
+    Args:
+        serialized_env_info: `KernelSerializedEnvInfo`
+        restore_out_dir_cmd: The command to restore value of `OUT_DIR`.
+    """
+
+    if not restore_out_dir_cmd:
+        restore_out_dir_cmd = ":"
+
+    return """#!/bin/bash -e
+        KLEAF_RESTORE_OUT_DIR_CMD={quoted_restore_out_dir_cmd}
+        if [ -n "${{BUILD_WORKSPACE_DIRECTORY}}" ] || [ "${{BAZEL_TEST}}" = "1" ]; then
+            . {setup_script_short}
+        else
+            . {setup_script}
+        fi
+        unset KLEAF_RESTORE_OUT_DIR_CMD
+    """.format(
+        quoted_restore_out_dir_cmd = shell.quote(restore_out_dir_cmd),
+        setup_script = serialized_env_info.setup_script.path,
+        setup_script_short = serialized_env_info.setup_script.short_path,
+    )
 
 kernel_utils = struct(
     filter_module_srcs = _filter_module_srcs,
     transform_kernel_build_outs = _transform_kernel_build_outs,
+    get_kernel_build_infos = _get_kernel_build_infos,
     check_kernel_build = _check_kernel_build,
     local_exec_requirements = _local_exec_requirements,
     split_kernel_module_deps = _split_kernel_module_deps,
     set_src_arch_cmd = _set_src_arch_cmd,
+    get_src_arch = _get_src_arch,
     create_kernel_module_kernel_build_info = _create_kernel_module_kernel_build_info,
     create_kernel_module_dep_info = _create_kernel_module_dep_info,
+    eval_restore_out_dir_cmd = _eval_restore_out_dir_cmd,
+    setup_serialized_env_cmd = _setup_serialized_env_cmd,
 )

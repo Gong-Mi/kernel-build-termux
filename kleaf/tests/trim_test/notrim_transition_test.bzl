@@ -16,7 +16,7 @@
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
-load("//build/kernel/kleaf/impl:abi/abi_transitions.bzl", "notrim_transition")
+load("//build/kernel/kleaf/impl:abi/abi_transitions.bzl", "abi_common_attrs", "notrim_transition")
 load("//build/kernel/kleaf/impl:abi/base_kernel_utils.bzl", "base_kernel_utils")
 load("//build/kernel/kleaf/impl:kernel_build.bzl", "kernel_build")
 load(
@@ -53,7 +53,7 @@ _fake_extracted_symbols = rule(
         "_allowlist_function_transition": attr.label(
             default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
         ),
-    },
+    } | abi_common_attrs(),
     cfg = notrim_transition,
 )
 
@@ -88,7 +88,6 @@ def notrim_transition_test(name):
         base_trim_str = "trim" if base_trim else "notrim"
         kernel_build(
             name = name + "_{}_base_build".format(base_trim_str),
-            build_config = "build.config.kernel",
             outs = [],
             trim_nonlisted_kmi = base_trim,
             kmi_symbol_list = "symbol_list_base",
@@ -111,7 +110,6 @@ def notrim_transition_test(name):
 
             kernel_build(
                 name = name + "_{}_{}_device_build".format(base_trim_str, device_trim_str),
-                build_config = "build.config.device",
                 base_kernel = name + "_{}_base_build".format(base_trim_str),
                 outs = [],
                 trim_nonlisted_kmi = device_trim,

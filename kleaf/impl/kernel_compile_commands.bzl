@@ -21,6 +21,7 @@ load(
 load(
     ":common_providers.bzl",
     "CompileCommandsInfo",
+    "KernelEnvToolchainsInfo",
 )
 load(":hermetic_toolchain.bzl", "hermetic_toolchain")
 
@@ -51,8 +52,46 @@ def _kernel_compile_commands_impl(ctx):
         ))
 
     script = ctx.actions.declare_file(ctx.attr.name + ".sh")
-    script_content = hermetic_tools.run_setup + """
-        OUTPUT=${1:-${BUILD_WORKSPACE_DIRECTORY}/compile_commands.json}
+
+    script_content = hermetic_tools.setup
+    script_content += ctx.attr._toolchains[KernelEnvToolchainsInfo].setup_env_var_cmd
+
+    # Handle rewritting clang path under user request
+    #  using the option --real_clang_path
+    script_content += """
+        # Default values
+        destination=
+        full_clang_path=0
+        out_directory="${BUILD_WORKSPACE_DIRECTORY}/out/bazel/compdb"
+
+        # Parse command-line options
+        while [[ ${#} -gt 0 ]]; do
+          opt=${1}
+          case "${opt}" in
+            --real_clang_path)
+              full_clang_path=1
+              shift
+              ;;
+            --out_directory)
+              out_directory="${2}"
+              shift
+              shift
+              ;;
+            *) # Positional argument
+              if [[ -z "${destination}" ]]; then
+                destination="${1}"
+                shift
+              else
+                echo "ERROR: Too many positional arguments." >&2
+                exit 1
+              fi
+              ;;
+          esac
+        done
+    """
+
+    script_content += """
+        OUTPUT=${destination:-${BUILD_WORKSPACE_DIRECTORY}/compile_commands.json}
         : > ${OUTPUT}.tmp
     """
 
@@ -70,11 +109,20 @@ def _kernel_compile_commands_impl(ctx):
             # But this is good enough for now, and more efficient because you
             # don't need to load the whole JSON list to memory.
             script_content += """
+                rsync -a --prune-empty-dirs \\
+                    --include '*/' \\
+                    --include '*.c' \\
+                    --include '*.S' \\
+                    --include '*.h' \\
+                    --include '*.cflags' \\
+                    --include '*.asflags' \\
+                    --include '*.ldflags' \\
+                    --exclude '*' ${{BUILD_WORKSPACE_DIRECTORY}}/{compile_commands_common_out_dir}/ ${{out_directory}}/
                 if [[ -s ${{OUTPUT}}.tmp ]]; then
                     echo ',' >> ${{OUTPUT}}.tmp
                 fi
                 sed -e '1d;$d' \\
-                    -e "s:\\${{COMMON_OUT_DIR}}:${{BUILD_WORKSPACE_DIRECTORY}}/{compile_commands_common_out_dir}:g" \\
+                    -e "s:\\${{COMMON_OUT_DIR}}:${{out_directory}}:g" \\
                     -e "s:\\${{ROOT_DIR}}:${{BUILD_WORKSPACE_DIRECTORY}}:g" \\
                     {compile_commands_with_vars} >> ${{OUTPUT}}.tmp
             """.format(
@@ -82,6 +130,26 @@ def _kernel_compile_commands_impl(ctx):
                 compile_commands_common_out_dir = info.compile_commands_common_out_dir.path,
             )
             direct_runfiles.append(info.compile_commands_with_vars)
+
+    # Handle full clang path rewrite if requested.
+    script_content += """
+        if [[ "${full_clang_path}" == "1" ]]; then
+            real_clang_path=$(realpath $(which clang))
+            sed -i "s:\\"command\\"\\: \\"clang:\\"command\\"\\: \\"${real_clang_path}:g" ${OUTPUT}.tmp
+        fi
+    """
+
+    # Replace env variables in .*flags with absolute paths.
+    script_content += """
+        extra_files=$(find ${out_directory} -name '*.cflags' -o -name '*.asflags')
+        for extra_file in ${extra_files}
+        do
+            sed -i'' \\
+                -e "s:\\${COMMON_OUT_DIR}:${out_directory}:g" \\
+                -e "s:\\${ROOT_DIR}:${BUILD_WORKSPACE_DIRECTORY}:g" \\
+                ${extra_file}
+        done
+    """
 
     script_content += """
         echo '[' > ${OUTPUT}
@@ -96,7 +164,12 @@ def _kernel_compile_commands_impl(ctx):
         executable = script,
         runfiles = ctx.runfiles(
             files = direct_runfiles,
-            transitive_files = hermetic_tools.deps,
+            transitive_files = depset(
+                transitive = [
+                    hermetic_tools.deps,
+                    ctx.attr._toolchains[KernelEnvToolchainsInfo].all_files,
+                ],
+            ),
         ),
     )
 
@@ -126,6 +199,11 @@ kernel_compile_commands = rule(
         # The ACK source tree may be checked out anywhere; it is not necessarily //common
         "_allowlist_function_transition": attr.label(
             default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
+        ),
+        "_toolchains": attr.label(
+            default = "//build/kernel/kleaf/impl:kernel_toolchains",
+            providers = [KernelEnvToolchainsInfo],
+            cfg = "exec",
         ),
     },
     executable = True,

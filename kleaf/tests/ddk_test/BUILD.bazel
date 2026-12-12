@@ -15,15 +15,15 @@
 load("//build/kernel/kleaf/impl:ddk/ddk_module.bzl", "ddk_module")
 load("//build/kernel/kleaf/impl:kernel_build.bzl", "kernel_build")
 load("//build/kernel/kleaf/tests:failure_test.bzl", "failure_test")
-load(":ddk_cflags_test.bzl", "ddk_cflags_test_suite")
 load(":ddk_headers_test.bzl", "ddk_headers_test_suite")
 load(":ddk_images_test.bzl", "ddk_images_test_suite")
+load(":ddk_module_config_test.bzl", "ddk_module_config_test_suite")
 load(":ddk_module_test.bzl", "ddk_module_test_suite")
 load(":ddk_submodule_test.bzl", "ddk_submodule_test")
 load(":ddk_uapi_headers_test.bzl", "ddk_uapi_headers_test_suite")
 load(":makefiles_test.bzl", "makefiles_test_suite")
 
-ddk_cflags_test_suite(name = "ddk_cflags_test_suite")
+ddk_module_config_test_suite(name = "ddk_module_config_test_suite")
 
 ddk_headers_test_suite(name = "ddk_headers_test_suite")
 
@@ -40,7 +40,6 @@ makefiles_test_suite(name = "makefiles_test_suite")
 kernel_build(
     name = "ddk_test_submodule_cross_package_test_kernel_build",
     outs = [],
-    build_config = "build.config.fake",
     tags = ["manual"],
 )
 
@@ -61,5 +60,14 @@ failure_test(
 
 test_suite(
     name = "ddk_test",
-    tests = None,  # All tests in this package
+    # All but "ddk_images_test_suite" as it depends on GKI build.
+    tests = [
+        "ddk_headers_test_suite",
+        "ddk_module_config_test_suite",
+        "ddk_module_test_suite",
+        "ddk_submodule_test",
+        "ddk_test_submodule_cross_package_test",
+        "ddk_uapi_headers_test_suite",
+        "makefiles_test_suite",
+    ],
 )

@@ -12,13 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@rules_python//python:defs.bzl", "py_binary")
+
 exports_files([
     "checkpatch_ignorelist",
 ])
 
 py_binary(
     name = "checkpatch_presubmit",
-    srcs = ["checkpatch_presubmit_bazel.py"],
+    srcs = [
+        "checkpatch_presubmit_bazel.py",
+    ],
     main = "checkpatch_presubmit_bazel.py",
     visibility = ["//visibility:private"],
+    deps = [
+        "//build/kernel/kleaf:wrapper",
+    ],
 )

@@ -1,4 +1,4 @@
-#!/system/bin/sh
+#!/bin/bash -e
 # Copyright (C) 2021 The Android Open Source Project
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,18 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-ROOT_DIR=$($(dirname $(dirname $(readlink -f "$0")))/gettop.sh)
+# Use host readlink. b/348003050
+MYPATH=$(readlink -f "$0")
+MYDIR=${MYPATH%/*}
+KLEAF_REPO_DIR=${MYDIR%build/kernel/kleaf}
+KLEAF_REPO_DIR=${KLEAF_REPO_DIR%/}
 
-if [ -z "$KLEAF_PYTHON3" ]; then
-    if [ -x "$ROOT_DIR/prebuilts/build-tools/path/aarch64-termux/python3" ]; then
-        PYTHON3="$ROOT_DIR/prebuilts/build-tools/path/aarch64-termux/python3"
-    elif [ -x "$PREFIX/bin/python3" ]; then
-        PYTHON3="$PREFIX/bin/python3"
-    else
-        PYTHON3="$ROOT_DIR/prebuilts/build-tools/path/linux-x86/python3"
-    fi
-else
-    PYTHON3="$KLEAF_PYTHON3"
-fi
-
-exec "$PYTHON3" "$(dirname "$(readlink -f "$0")")/bazel.py" "$ROOT_DIR" "$@"
+exec "$KLEAF_REPO_DIR"/prebuilts/build-tools/linux_musl-x86/bin/py3-cmd "$MYDIR"/bazel.py "$@"

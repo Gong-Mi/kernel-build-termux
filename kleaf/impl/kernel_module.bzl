@@ -19,6 +19,7 @@ Makefile and Kbuild files are required.
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+load("@kernel_toolchain_info//:dict.bzl", "VARS")
 load("//build/kernel/kleaf:directory_with_structure.bzl", dws = "directory_with_structure")
 load(
     "//build/kernel/kleaf/artifact_tests:kernel_test.bzl",
@@ -30,19 +31,22 @@ load(
     "CompileCommandsInfo",
     "CompileCommandsSingleInfo",
     "DdkConfigInfo",
+    "DdkHeadersInfo",
+    "DdkLibraryInfo",
     "DdkSubmoduleInfo",
     "GcovInfo",
     "KernelBuildExtModuleInfo",
     "KernelCmdsInfo",
-    "KernelEnvAndOutputsInfo",
     "KernelEnvAttrInfo",
     "KernelModuleInfo",
     "KernelModuleSetupInfo",
+    "KernelSerializedEnvInfo",
     "KernelUnstrippedModulesInfo",
+    "ModuleSymversFileInfo",
     "ModuleSymversInfo",
 )
 load(":compile_commands_utils.bzl", "compile_commands_utils")
-load(":ddk/ddk_headers.bzl", "DdkHeadersInfo")
+load(":ddk/ddk_config/ddk_config_info_subrule.bzl", "empty_ddk_config_info")
 load(":debug.bzl", "debug")
 load(":gcov_utils.bzl", "gcov_attrs", "get_grab_gcno_step")
 load(":hermetic_toolchain.bzl", "hermetic_toolchain")
@@ -51,6 +55,18 @@ load(":stamp.bzl", "stamp")
 load(":utils.bzl", "kernel_utils")
 
 visibility("//build/kernel/kleaf/...")
+
+def _module_output_cmd():
+    """If the branch supports MO, return a command that uses it. Otherwise uses VPATH.
+
+    6.13 supports MO, which allows building external modules to be built
+    in a separate output directory. Between 6.10 and 6.13, VPATH needs to be
+    set to workaround the issue.
+    """
+
+    if VARS.get("KLEAF_INTERNAL_EXT_MODULE_SEPARATE_BUILD_DIR") != "1":
+        return "VPATH=${ROOT_DIR}/${KERNEL_DIR}"
+    return "MO=${OUT_DIR}/${ext_mod_rel}"
 
 def kernel_module(
         name,
@@ -249,6 +265,17 @@ def _get_implicit_outs(ctx):
     return list(implicit_outs_to_srcs.keys())
 
 def _kernel_module_impl(ctx):
+    if not ctx.attr.internal_ddk_makefiles_dir:
+        message = """{}: kernel_module() is deprecated. Use ddk_module() instead.
+    See build/kernel/kleaf/docs/ddk/main.md for using the DDK.
+""".format(ctx.label)
+
+        if ctx.attr._kernel_module_fail[BuildSettingInfo].value:
+            fail(message)
+
+        # buildifier: disable=print
+        print("\nWARNING: {}".format(message))
+
     split_deps = kernel_utils.split_kernel_module_deps(ctx.attr.deps, ctx.label)
     kernel_module_deps = split_deps.kernel_modules
     kernel_module_deps = [kernel_utils.create_kernel_module_dep_info(target) for target in kernel_module_deps]
@@ -263,10 +290,22 @@ def _kernel_module_impl(ctx):
     _check_module_symvers_restore_path(kernel_module_deps, ctx.label)
 
     # Define where to build the external module (default to the package name)
-    ext_mod = ctx.attr.makefile[0].label.package if ctx.attr.makefile else ctx.label.package
+    if ctx.attr.makefile:
+        ext_mod_label = ctx.attr.makefile[0].label
+    else:
+        ext_mod_label = ctx.label
+    ext_mod = paths.join(ext_mod_label.workspace_root, ext_mod_label.package)
+
+    if not ext_mod:
+        fail("""{label}: kernel_module must not be defined at the top-level package of the main repository.
+                Move it to a sub-package, e.g. @{workspace_name}//{label_name}:{label_name}""".format(
+            label = ctx.label,
+            workspace_name = ctx.label.workspace_name,
+            label_name = ctx.label.name,
+        ))
 
     if ctx.files.makefile and ctx.file.internal_ddk_makefiles_dir:
-        fail("{}: must not define `makefile` for `ddk_module`")
+        fail("{label}: must not define `makefile` for `ddk_module`".format(ctx.label))
 
     inputs = []
     inputs += ctx.files.makefile
@@ -278,7 +317,6 @@ def _kernel_module_impl(ctx):
     module_srcs = depset(transitive = module_srcs)
 
     transitive_inputs = [module_srcs]
-    transitive_inputs.append(ctx.attr.kernel_build[KernelBuildExtModuleInfo].module_scripts)
     for kernel_module_dep in kernel_module_deps:
         transitive_inputs.append(kernel_module_dep.kernel_module_setup_info.inputs)
 
@@ -292,12 +330,17 @@ def _kernel_module_impl(ctx):
     ]
     transitive_tools = []
 
-    modules_staging_dws = dws.make(ctx, "{}/staging".format(ctx.attr.name))
-    kernel_uapi_headers_dws = dws.make(ctx, "{}/kernel-uapi-headers.tar.gz_staging".format(ctx.attr.name))
-    outdir = modules_staging_dws.directory.dirname
+    modules_staging_dws = None
+    kernel_uapi_headers_dws = None
+    if ctx.attr.internal_modules_install:
+        modules_staging_dws = dws.make(ctx, "{}/staging".format(ctx.attr.name))
+        kernel_uapi_headers_dws = dws.make(ctx, "{}/kernel-uapi-headers.tar.gz_staging".format(ctx.attr.name))
+
+    outdir = paths.join(ctx.bin_dir.path, ctx.label.workspace_root, ctx.label.package, ctx.label.name)
 
     unstripped_dir = None
-    if ctx.attr.kernel_build[KernelBuildExtModuleInfo].collect_unstripped_modules:
+    if ctx.attr.kernel_build[KernelBuildExtModuleInfo].collect_unstripped_modules or \
+       ctx.attr.internal_collect_unstripped_modules:
         unstripped_dir = ctx.actions.declare_directory("{name}/unstripped".format(name = ctx.label.name))
 
     output_files = [] + ctx.outputs.outs
@@ -330,14 +373,19 @@ def _kernel_module_impl(ctx):
     )
     inputs.append(all_module_names_file)
 
-    module_symvers = ctx.actions.declare_file("{}/{}".format(ctx.attr.name, ctx.attr.internal_module_symvers_name))
-    check_no_remaining = ctx.actions.declare_file("{name}/{name}.check_no_remaining".format(name = ctx.attr.name))
-    command_outputs = [
-        module_symvers,
-        check_no_remaining,
-    ]
-    command_outputs += dws.files(modules_staging_dws)
-    command_outputs += dws.files(kernel_uapi_headers_dws)
+    command_outputs = []
+    module_symvers = None
+    check_no_remaining = None
+    if ctx.attr.internal_modules_install:
+        module_symvers = ctx.actions.declare_file("{}/{}".format(ctx.attr.name, ctx.attr.internal_module_symvers_name))
+        check_no_remaining = ctx.actions.declare_file("{name}/{name}.check_no_remaining".format(name = ctx.attr.name))
+        command_outputs += [
+            module_symvers,
+            check_no_remaining,
+        ]
+        command_outputs += dws.files(modules_staging_dws)
+        command_outputs += dws.files(kernel_uapi_headers_dws)
+
     if unstripped_dir:
         command_outputs.append(unstripped_dir)
 
@@ -362,25 +410,44 @@ def _kernel_module_impl(ctx):
 
     # Determine the proper script to set up environment
     if ctx.attr.internal_ddk_config:
-        setup_info = ctx.attr.internal_ddk_config[KernelEnvAndOutputsInfo]
+        setup_info = ctx.attr.internal_ddk_config[KernelSerializedEnvInfo]
     elif ctx.attr.generate_btf:
         # All outputs are required for BTF generation, including vmlinux image
-        setup_info = ctx.attr.kernel_build[KernelBuildExtModuleInfo].modules_env_and_all_outputs_info
+        setup_info = ctx.attr.kernel_build[KernelBuildExtModuleInfo].mod_full_env
     else:
-        setup_info = ctx.attr.kernel_build[KernelBuildExtModuleInfo].modules_env_and_minimal_outputs_info
+        setup_info = ctx.attr.kernel_build[KernelBuildExtModuleInfo].mod_min_env
     transitive_inputs.append(setup_info.inputs)
     transitive_tools.append(setup_info.tools)
-    command = setup_info.get_setup_script(
-        data = setup_info.data,
+    command = kernel_utils.setup_serialized_env_cmd(
+        serialized_env_info = setup_info,
         restore_out_dir_cmd = cache_dir_step.cmd,
     )
 
+    # Disable CLANG_AUTOFDO_PROFILE from the main kernel. That's the profile for the kernel
+    # image, not for the module, and the profile is not present anyway if we are building
+    # against prebuilts.
     command += """
-             # create dirs for modules
-               mkdir -p {kernel_uapi_headers_dir}/usr
+        unset CLANG_AUTOFDO_PROFILE
+    """
+
+    command += """
+        # For DDK modules with all sources generated, {ext_mod}/ may not even exist. Create it.
+        if [[ ! -d "{ext_mod}" ]]; then
+            mkdir -p "{ext_mod}"
+        fi
+        # Set variables
+        ext_mod_rel=$(realpath ${{ROOT_DIR}}/{ext_mod} --relative-to ${{KERNEL_DIR}})
     """.format(
-        kernel_uapi_headers_dir = kernel_uapi_headers_dws.directory.path,
+        ext_mod = ext_mod,
     )
+
+    if kernel_uapi_headers_dws:
+        command += """
+                # create dirs for modules
+                mkdir -p {kernel_uapi_headers_dir}/usr
+        """.format(
+            kernel_uapi_headers_dir = kernel_uapi_headers_dws.directory.path,
+        )
     for kernel_module_dep in kernel_module_deps:
         command += kernel_module_dep.kernel_module_setup_info.setup
 
@@ -397,7 +464,7 @@ def _kernel_module_impl(ctx):
         )
 
     drop_modules_order_cmd = ""
-    if ctx.attr.internal_drop_modules_order:
+    if ctx.attr.internal_drop_modules_order and modules_staging_dws:
         drop_modules_order_cmd = """
             # Delete unnecessary modules.order.*, which will be re-generated by depmod.
               rm -f {modules_staging_dir}/lib/modules/*/extra/{ext_mod}/modules.order.*
@@ -414,8 +481,21 @@ def _kernel_module_impl(ctx):
         command += """
              # Restore Makefile and Kbuild
                cp -r {ddk_makefiles}/* {ext_mod}/
-             # Replace env var in cflags files
-               find {ext_mod} -name '*.cflags' -exec sed -i'' -e 's:$(ROOT_DIR):'"${{ROOT_DIR}}"':g' {{}} \\+
+
+             # Replace env var in cflags/asflags/.cmd files
+             # find -exec sed is error-prone due to readdir() issues, so save it to a
+             # variable first.
+             # No need to parse .ldflags because we don't write $(ROOT_DIR) to .ldflags;
+             # see gen_makefiles.py
+            (
+                files=$(find {ext_mod} -name '*.cflags_shipped' -o -name '*.asflags_shipped')
+                sed -i'' -e 's:$(ROOT_DIR):'"${{ROOT_DIR}}"':g' ${{files}}
+
+                files=$(find {ext_mod} -name '*.cmd_shipped')
+                if [ -n "${{files}}" ]; then
+                    sed -i'' -e 's:$(srctree):'"${{ROOT_DIR}}/${{KERNEL_DIR}}"':g' ${{files}}
+                fi
+            )
         """.format(
             ddk_makefiles = ctx.file.internal_ddk_makefiles_dir.path,
             ext_mod = ext_mod,
@@ -430,16 +510,19 @@ def _kernel_module_impl(ctx):
     command_outputs += modpost_warn.outputs
 
     # Keep a record of the modules.order generated by `make`.
-    modules_order = ctx.actions.declare_file("{}/modules.order".format(ctx.attr.name))
-    command_outputs.append(modules_order)
-    grab_modules_order_cmd = """
-        # Backup modules.order files before optionally dropping them.
-        cp -L -p {modules_staging_dir}/lib/modules/*/extra/{ext_mod}/modules.order.* {modules_order}
-    """.format(
-        ext_mod = ext_mod,
-        modules_staging_dir = modules_staging_dws.directory.path,
-        modules_order = modules_order.path,
-    )
+    grab_modules_order_cmd = ""
+    modules_order = None
+    if modules_staging_dws:
+        modules_order = ctx.actions.declare_file("{}/modules.order".format(ctx.attr.name))
+        command_outputs.append(modules_order)
+        grab_modules_order_cmd = """
+            # Backup modules.order files before optionally dropping them.
+            cp -L -p {modules_staging_dir}/lib/modules/*/extra/{ext_mod}/modules.order.* {modules_order}
+        """.format(
+            ext_mod = ext_mod,
+            modules_staging_dir = modules_staging_dws.directory.path,
+            modules_order = modules_order.path,
+        )
 
     make_filter = ""
     if not ctx.attr.generate_btf:
@@ -447,32 +530,69 @@ def _kernel_module_impl(ctx):
         make_filter = " 2> >(sed '/Skipping BTF generation/d' >&2) "
 
     command += """
-             # Set variables
-               ext_mod_rel=$(realpath ${{ROOT_DIR}}/{ext_mod} --relative-to ${{KERNEL_DIR}})
-
              # Actual kernel module build
-               make -C {ext_mod} ${{TOOL_ARGS}} M=${{ext_mod_rel}} O=${{OUT_DIR}} KERNEL_SRC=${{ROOT_DIR}}/${{KERNEL_DIR}} {make_filter} {make_redirect}
+               make -C {ext_mod} ${{TOOL_ARGS}} M=${{ext_mod_rel}} O=${{OUT_DIR}} {mo_cmd} \\
+                    KERNEL_SRC=${{ROOT_DIR}}/${{KERNEL_DIR}} \\
+                    {extra_make_goals} \\
+                    {make_filter} {make_redirect}
     """.format(
         ext_mod = ext_mod,
+        mo_cmd = _module_output_cmd(),
+        extra_make_goals = " ".join(ctx.attr.internal_extra_make_goals),
         make_filter = make_filter,
         make_redirect = modpost_warn.make_redirect,
     )
 
     # TODO(b/291955924): make the `make` invocations parallel
+    command += """
+        # Build compdb
+    """
     for goal in compile_commands_utils.additional_make_goals(ctx):
         command += """
-                make -C {ext_mod} ${{TOOL_ARGS}} M=${{ext_mod_rel}} O=${{OUT_DIR}} KERNEL_SRC=${{ROOT_DIR}}/${{KERNEL_DIR}} {goal} {make_filter} {make_redirect}
+            make -C {ext_mod} ${{TOOL_ARGS}} M=${{ext_mod_rel}} O=${{OUT_DIR}} {mo_cmd} KERNEL_SRC=${{ROOT_DIR}}/${{KERNEL_DIR}} {goal} {make_filter} {make_redirect}
         """.format(
             ext_mod = ext_mod,
+            mo_cmd = _module_output_cmd(),
             goal = goal,
             make_filter = make_filter,
             make_redirect = modpost_warn.make_redirect,
         )
-
     command += """
+        {get_compdb_outputs}
+
+        # Grab *.gcno files
+        {grab_gcno_step_cmd}
+    """.format(
+        get_compdb_outputs = compile_commands_step.cmd,
+        grab_gcno_step_cmd = grab_gcno_step.cmd,
+    )
+
+    # For ddk_library etc., directly copy output files in the main action.
+    if not ctx.attr.internal_modules_install:
+        for short_name, out in zip(original_outs, output_files):
+            if out.extension == "cmd_shipped":
+                # Remove absolute paths in *.cmd files.
+                fmt = """
+                    sed -e "s:${{ROOT_DIR}}/${{KERNEL_DIR}}/:"'$(srctree)/:g' \\
+                        -e "s:${{ROOT_DIR}}/:"'$(srctree)/'"$(realpath ${{ROOT_DIR}} --relative-to ${{KERNEL_DIR}})/:g" \\
+                        < ${{OUT_DIR}}/${{ext_mod_rel}}/{short_name_trimmed} > {out}
+                """
+            else:
+                fmt = "\ncp -aL ${{OUT_DIR}}/${{ext_mod_rel}}/{short_name_trimmed} {out}\n"
+            command += fmt.format(
+                short_name_trimmed = short_name.removesuffix("_shipped"),
+                out = out.path,
+            )
+        command_outputs += output_files
+
+    # For kernel_module/ddk_module, install to staging directory, and use
+    # a separate action to copy output files.
+    if ctx.attr.internal_modules_install:
+        command += """
              # Install into staging directory
                make -C {ext_mod} ${{TOOL_ARGS}} DEPMOD=true M=${{ext_mod_rel}} \
-                   O=${{OUT_DIR}} KERNEL_SRC=${{ROOT_DIR}}/${{KERNEL_DIR}}     \
+                   O=${{OUT_DIR}} {mo_cmd}                                     \
+                   KERNEL_SRC=${{ROOT_DIR}}/${{KERNEL_DIR}}                    \
                    INSTALL_MOD_PATH=$(realpath {modules_staging_dir})          \
                    INSTALL_MOD_DIR=extra/{ext_mod}                             \
                    KERNEL_UAPI_HEADERS_DIR=$(realpath {kernel_uapi_headers_dir}) \
@@ -497,39 +617,34 @@ def _kernel_module_impl(ctx):
 
              # Grab unstripped modules
                {grab_unstripped_cmd}
-             # Grab *.gcno files
-               {grab_gcno_step_cmd}
              # Grab *.cmd
                {grab_cmd_cmd}
-             # Grab compile_commands.json
-               {compile_commands_cmd}
              # Move Module.symvers
                rsync -aL ${{OUT_DIR}}/${{ext_mod_rel}}/Module.symvers {module_symvers}
              # Grab and then drop modules.order
                {grab_modules_order_cmd}
                {drop_modules_order_cmd}
                """.format(
-        label = ctx.label,
-        ext_mod = ext_mod,
-        generate_btf = int(ctx.attr.generate_btf),
-        module_symvers = module_symvers.path,
-        modules_staging_dir = modules_staging_dws.directory.path,
-        outdir = outdir,
-        kernel_uapi_headers_dir = kernel_uapi_headers_dws.directory.path,
-        module_strip_flag = module_strip_flag,
-        check_declared_output_list = ctx.executable._check_declared_output_list.path,
-        all_module_names_file = all_module_names_file.path,
-        grab_unstripped_cmd = grab_unstripped_cmd,
-        check_no_remaining = check_no_remaining.path,
-        grab_modules_order_cmd = grab_modules_order_cmd,
-        drop_modules_order_cmd = drop_modules_order_cmd,
-        grab_gcno_step_cmd = grab_gcno_step.cmd,
-        grab_cmd_cmd = grab_cmd_step.cmd,
-        compile_commands_cmd = compile_commands_step.cmd,
-    )
+            label = ctx.label,
+            ext_mod = ext_mod,
+            mo_cmd = _module_output_cmd(),
+            generate_btf = int(ctx.attr.generate_btf),
+            module_symvers = module_symvers.path,
+            modules_staging_dir = modules_staging_dws.directory.path,
+            outdir = outdir,
+            kernel_uapi_headers_dir = kernel_uapi_headers_dws.directory.path,
+            module_strip_flag = module_strip_flag,
+            check_declared_output_list = ctx.executable._check_declared_output_list.path,
+            all_module_names_file = all_module_names_file.path,
+            grab_unstripped_cmd = grab_unstripped_cmd,
+            check_no_remaining = check_no_remaining.path,
+            grab_modules_order_cmd = grab_modules_order_cmd,
+            drop_modules_order_cmd = drop_modules_order_cmd,
+            grab_cmd_cmd = grab_cmd_step.cmd,
+        )
 
-    command += dws.record(modules_staging_dws)
-    command += dws.record(kernel_uapi_headers_dws)
+        command += dws.record(modules_staging_dws)
+        command += dws.record(kernel_uapi_headers_dws)
 
     # Unlike other rules (e.g. KernelBuild / ModulesPrepare), a DDK module must be executed
     # in a sandbox so that restoring the makefiles does not mutate the source tree. However,
@@ -551,24 +666,29 @@ def _kernel_module_impl(ctx):
         tools = depset(tools, transitive = transitive_tools),
         outputs = command_outputs,
         command = command,
-        progress_message = "Building external kernel module {}{}".format(
+        progress_message = "Building {}{} %{{label}}".format(
+            ctx.attr.internal_mnemonic,
             ctx.attr.kernel_build[KernelEnvAttrInfo].progress_message_note,
-            ctx.label,
         ),
         execution_requirements = execution_requirements,
     )
 
-    # Additional outputs because of the value in outs. This is
-    # [basename(out) for out in outs] - outs
-    additional_declared_outputs = []
-    for short_name, out in zip(original_outs, output_files):
-        if "/" in short_name:
-            additional_declared_outputs.append(ctx.actions.declare_file("{name}/{basename}".format(
-                name = ctx.attr.name,
-                basename = out.basename,
-            )))
-        original_outs_base.append(out.basename)
-    cp_cmd_outputs = output_files + additional_declared_outputs
+    cp_cmd_outputs = []
+    if ctx.attr.internal_modules_install:
+        # For kernel_module/ddk_module, modules are installed to module_staging_dir.
+        # We need a separate action to copy them out. For ddk_library this is done in the main
+        # action already.
+        # Additional outputs because of the value in outs. This is
+        # [basename(out) for out in outs] - outs
+        additional_declared_outputs = []
+        for short_name, out in zip(original_outs, output_files):
+            if "/" in short_name:
+                additional_declared_outputs.append(ctx.actions.declare_file("{name}/{basename}".format(
+                    name = ctx.attr.name,
+                    basename = out.basename,
+                )))
+            original_outs_base.append(out.basename)
+        cp_cmd_outputs = output_files + additional_declared_outputs
 
     if cp_cmd_outputs:
         hermetic_tools = hermetic_toolchain.get(ctx)
@@ -595,58 +715,81 @@ def _kernel_module_impl(ctx):
             ),
             outputs = cp_cmd_outputs,
             command = command,
-            progress_message = "Copying outputs {}".format(ctx.label),
+            progress_message = "Copying outputs %{label}",
         )
 
-    module_symvers_restore_path = paths.join(ext_mod, ctx.attr.internal_module_symvers_name)
-    setup = """
-             # Use a new shell to avoid polluting variables
-               (
-             # Set variables
-               # realpath requires the existence of ${{ROOT_DIR}}/{ext_mod}, which may not be the case for
-               # _kernel_modules_install. Make that.
-               mkdir -p ${{ROOT_DIR}}/{ext_mod}
-               ext_mod_rel=$(realpath ${{ROOT_DIR}}/{ext_mod} --relative-to ${{KERNEL_DIR}})
-             # Restore Modules.symvers
-               mkdir -p $(dirname ${{COMMON_OUT_DIR}}/{module_symvers_restore_path})
-               rsync -aL {module_symvers} ${{COMMON_OUT_DIR}}/{module_symvers_restore_path}
-             # New shell ends
-               )
-    """.format(
-        ext_mod = ext_mod,
-        module_symvers = module_symvers.path,
-        internal_module_symvers_name = ctx.attr.internal_module_symvers_name,
-        module_symvers_restore_path = module_symvers_restore_path,
-    )
+    module_symvers_restore_path = None
+    setup = ""
+    setup_deps = []
+    if module_symvers:
+        setup += """
+            # Use a new shell to avoid polluting variables
+            (
+            # Set variables
+            # realpath requires the existence of ${{ROOT_DIR}}/{ext_mod}, which may not be the case for
+            # _kernel_modules_install. Make that.
+            mkdir -p ${{ROOT_DIR}}/{ext_mod}
+            ext_mod_rel=$(realpath ${{ROOT_DIR}}/{ext_mod} --relative-to ${{KERNEL_DIR}})
+        """.format(
+            ext_mod = ext_mod,
+        )
+        setup_deps.append(module_symvers)
+        module_symvers_restore_path = paths.join(ext_mod, ctx.attr.internal_module_symvers_name)
+        setup += """
+            # Restore Modules.symvers
+            mkdir -p $(dirname ${{COMMON_OUT_DIR}}/{module_symvers_restore_path})
+            rsync -aL {module_symvers} ${{COMMON_OUT_DIR}}/{module_symvers_restore_path}
+        """.format(
+            module_symvers = module_symvers.path,
+            module_symvers_restore_path = module_symvers_restore_path,
+        )
+        setup += """
+            # New shell ends
+            )
+        """
 
     if ctx.attr.internal_ddk_makefiles_dir:
         ddk_headers_info = ctx.attr.internal_ddk_makefiles_dir[DdkHeadersInfo]
     else:
-        ddk_headers_info = DdkHeadersInfo(
-            files = depset(),
-            includes = depset(),
-            linux_includes = depset(),
-        )
+        ddk_headers_info = DdkHeadersInfo(include_infos = depset(), files = depset())
 
+    output_group_args = {}
     if ctx.attr.internal_ddk_config:
         ddk_config_info = ctx.attr.internal_ddk_config[DdkConfigInfo]
     else:
-        ddk_config_info = DdkConfigInfo(kconfig = depset(), defconfig = depset())
+        ddk_config_info = empty_ddk_config_info(
+            kernel_build_ddk_config_env =
+                ctx.attr.kernel_build[KernelBuildExtModuleInfo].ddk_config_env,
+        )
 
     # Only declare outputs in the "outs" list. For additional outputs that this rule created,
     # the label is available, but this rule doesn't explicitly return it in the info.
     # Also add check_no_remaining in the list of default outputs so that, when
     # outs is empty, the KernelModule action is still executed, and so
     # is check_declared_output_list.
+    default_info_files = list(output_files)
+    if check_no_remaining:
+        default_info_files.append(check_no_remaining)
+    if module_symvers:
+        default_info_files.append(module_symvers)
+    if modules_order:
+        output_group_args["modules.order"] = depset([modules_order])
+
+    transitive_files = depset(
+        output_files,
+        transitive = [dep.kernel_module_info.transitive_files for dep in kernel_module_deps],
+    )
+
     return [
         # Sync list of infos with kernel_module_group.
         DefaultInfo(
-            files = depset(output_files + [check_no_remaining, module_symvers] + grab_gcno_step.outputs),
+            files = depset(default_info_files + grab_gcno_step.outputs),
             # For kernel_module_test
             runfiles = ctx.runfiles(files = output_files),
         ),
+        OutputGroupInfo(**output_group_args),
         KernelModuleSetupInfo(
-            inputs = depset([module_symvers]),
+            inputs = depset(setup_deps),
             setup = setup,
         ),
         KernelModuleInfo(
@@ -656,7 +799,8 @@ def _kernel_module_impl(ctx):
             files = depset(output_files),
             packages = depset([ext_mod]),
             label = ctx.label,
-            modules_order = depset([modules_order]),
+            modules_order = depset([modules_order]) if modules_order else depset(),
+            transitive_files = transitive_files,
         ),
         KernelUnstrippedModulesInfo(
             directories = depset([unstripped_dir], order = "postorder"),
@@ -666,7 +810,7 @@ def _kernel_module_impl(ctx):
             # path/to/package/target_name/target_name_Module.symvers -> path/to/package/target_name_Module.symvers;
             # This is similar to ${{OUT_DIR}}/${{ext_mod_rel}}
             # It is needed to remove the `target_name` because we declare_file({name}/{internal_module_symvers_name}) above.
-            restore_paths = depset([module_symvers_restore_path]),
+            restore_paths = depset([module_symvers_restore_path]) if module_symvers_restore_path else depset(),
         ),
         ddk_headers_info,
         ddk_config_info,
@@ -684,6 +828,12 @@ def _kernel_module_impl(ctx):
                 compile_commands_common_out_dir = compile_commands_step.compile_commands_common_out_dir,
             )]),
         ),
+        ModuleSymversFileInfo(
+            module_symvers = depset([module_symvers]) if module_symvers else depset(),
+        ),
+        DdkLibraryInfo(
+            files = depset(default_info_files if ctx.attr.internal_is_ddk_library else []),
+        ),
     ]
 
 def _kernel_module_additional_attrs():
@@ -694,8 +844,7 @@ def _kernel_module_additional_attrs():
 
 _kernel_module = rule(
     implementation = _kernel_module_impl,
-    doc = """
-""",
+    doc = """`make` out of tree.""",
     attrs = {
         "srcs": attr.label_list(
             mandatory = True,
@@ -712,7 +861,37 @@ _kernel_module = rule(
         "internal_module_symvers_name": attr.string(default = "Module.symvers"),
         "internal_drop_modules_order": attr.bool(),
         "internal_exclude_kernel_build_module_srcs": attr.bool(),
-        "internal_ddk_config": attr.label(providers = [KernelEnvAndOutputsInfo]),
+        "internal_ddk_config": attr.label(providers = [
+            KernelSerializedEnvInfo,
+            DdkConfigInfo,
+        ]),
+        "internal_collect_unstripped_modules": attr.bool(),
+        "internal_extra_make_goals": attr.string_list(
+            doc = "List of extra make goals to build",
+        ),
+        "internal_is_ddk_library": attr.bool(
+            doc = "If true, outputs are placed in DdkLibraryInfo",
+        ),
+        "internal_compdb": attr.string(
+            doc = """
+                If `respect_build_setting`, respects build_compile_commands setting.
+                If `skip`, always skip compdb step regardless of build_compile_commands setting.
+            """,
+            default = "respect_build_setting",
+            values = ["respect_build_setting", "skip"],
+        ),
+        "internal_modules_install": attr.bool(
+            doc = """
+                If true, install modules, copy installed modules as outputs, and do other steps.
+
+                If false, copy outputs from $OUT_DIR directly, and skip `make modules_install` and other steps.
+            """,
+            default = True,
+        ),
+        "internal_mnemonic": attr.string(
+            default = "external kernel module",
+            doc = "Descriptive string for the mnemonic",
+        ),
         "generate_btf": attr.bool(
             default = False,
             doc = "See [kernel_module.generate_btf](#kernel_module-generate_btf)",
@@ -736,12 +915,16 @@ _kernel_module = rule(
             cfg = "exec",
             executable = True,
         ),
-        "_config_is_stamp": attr.label(default = "//build/kernel/kleaf:config_stamp"),
         "_preserve_cmd": attr.label(default = "//build/kernel/kleaf/impl:preserve_cmd"),
         "_debug_print_scripts": attr.label(default = "//build/kernel/kleaf:debug_print_scripts"),
         "_debug_modpost_warn": attr.label(default = "//build/kernel/kleaf:debug_modpost_warn"),
+        "_kernel_module_fail": attr.label(default = "//build/kernel/kleaf:incompatible_kernel_module_fail"),
     } | _kernel_module_additional_attrs() | gcov_attrs(),
     toolchains = [hermetic_toolchain.type],
+    subrules = [
+        empty_ddk_config_info,
+        stamp.ext_mod_get_localversion_file,
+    ],
 )
 
 def _kernel_module_set_defaults(kwargs):

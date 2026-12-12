@@ -14,28 +14,31 @@
 
 """Generate an SPDX SBOM."""
 
+load("@kernel_toolchain_info//:dict.bzl", "VARS")
 load(":common_providers.bzl", "KernelBuildUnameInfo")
 
 visibility("//build/kernel/kleaf/...")
 
 def _kernel_sbom_impl(ctx):
-    output_file = ctx.actions.declare_file("{}/kernel_sbom.spdx.json".format(ctx.label.name))
     kernel_release = ctx.attr.kernel_build[KernelBuildUnameInfo].kernel_release
 
-    srcs_depset = depset(transitive = [target.files for target in ctx.attr.srcs])
+    srcs = [ctx.attr.kernel_build] + ctx.attr.srcs
+    srcs_depset = depset(transitive = [target.files for target in srcs])
+    output_file = ctx.actions.declare_file("{}/{}".format(ctx.label.name, ctx.attr.out))
 
     args = ctx.actions.args()
     args.add("--output_file", output_file)
     args.add_all("--files", srcs_depset)
     args.add("--version_file", kernel_release)
+    args.add("--readelf", ctx.executable._readelf)
 
     ctx.actions.run(
         mnemonic = "KernelSbom",
-        inputs = depset([kernel_release], transitive = [srcs_depset]),
+        inputs = depset([kernel_release, ctx.executable._readelf], transitive = [srcs_depset]),
         outputs = [output_file],
         executable = ctx.executable._kernel_sbom,
         arguments = [args],
-        progress_message = "Generating Kernel SBOM {}".format(ctx.label),
+        progress_message = "Generating Kernel SBOM %{label}",
     )
 
     return [
@@ -46,15 +49,31 @@ kernel_sbom = rule(
     implementation = _kernel_sbom_impl,
     doc = """Generate an SPDX SBOM for kernels.""",
     attrs = {
-        "srcs": attr.label_list(mandatory = True, allow_files = True),
+        "srcs": attr.label_list(
+            mandatory = False,
+            allow_files = True,
+            doc = "List of [kernel_module](#kernel_module) targets",
+        ),
         "kernel_build": attr.label(
             mandatory = True,
             providers = [KernelBuildUnameInfo],
+            doc = """The [`kernel_build()`](#kernel_build) target.""",
+        ),
+        "out": attr.string(
+            default = "kernel_sbom.spdx.json",
+            doc = "The output SPDX JSON file name.",
         ),
         "_kernel_sbom": attr.label(
             default = "//build/kernel/kleaf:kernel_sbom",
             cfg = "exec",
             executable = True,
+        ),
+        "_readelf": attr.label(
+            # Use llvm-readelf from the same selected Kleaf clang toolchain.
+            default = "@kleaf_clang_toolchain//:bin/llvm-readelf",
+            cfg = "exec",
+            executable = True,
+            allow_files = True,
         ),
     },
 )

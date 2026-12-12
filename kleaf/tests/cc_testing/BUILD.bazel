@@ -1,4 +1,5 @@
 load("@bazel_skylib//rules:build_test.bzl", "build_test")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 load("//build/kernel/kleaf:hermetic_tools.bzl", "hermetic_genrule")
 load("//build/kernel/kleaf/impl:android_filegroup.bzl", "android_filegroup")
 
@@ -23,12 +24,39 @@ cc_library(
 )
 
 cc_binary(
+    name = "mybin_fully_static_linux_x86_64_musl",
+    srcs = [
+        "bin.c",
+        "lib.h",
+    ],
+    features = ["fully_static_link"],
+    linkstatic = True,
+    tags = ["manual"],
+    target_compatible_with = _LINUX_X86_64 + [
+        "//build/kernel/kleaf/platforms/libc:musl",
+    ],
+    deps = [":mylib_linux_x86_64"],
+)
+
+alias(
+    name = "mybin_fully_static_linux_x86_64",
+    actual = select({
+        # glibc doesn't work with fully_static_link: b/348087663
+        "//build/kernel/kleaf/platforms/libc:glibc": ":hello_world_linux_x86_64",
+        # musl requires fully_static_link. This is implicit but it is okay to
+        # make it explicit.
+        "//build/kernel/kleaf/platforms/libc:musl": ":mybin_fully_static_linux_x86_64_musl",
+    }),
+)
+
+cc_binary(
     name = "mybin_static_linux_x86_64",
     srcs = [
         "bin.c",
         "lib.h",
     ],
     linkstatic = True,
+    tags = ["manual"],
     target_compatible_with = _LINUX_X86_64,
     deps = [":mylib_linux_x86_64"],
 )
@@ -49,10 +77,26 @@ cc_binary(
     srcs = [
         "openssl_client.c",
     ],
+    linkstatic = False,
     target_compatible_with = _LINUX_X86_64,
     deps = [
-        "//prebuilts/kernel-build-tools:linux_x86_imported_libs",
+        "//prebuilts/kernel-build-tools:imported_libs",
     ],
+)
+
+cc_binary(
+    name = "cpp_linux_x86_64",
+    srcs = ["cpp.cpp"],
+    target_compatible_with = _LINUX_X86_64,
+)
+
+cc_binary(
+    name = "pthread_linux_x86_64",
+    srcs = ["pthread.c"],
+    linkopts = [
+        "-lpthread",
+    ],
+    target_compatible_with = _LINUX_X86_64,
 )
 
 # genrule that applies the `cfg = exec` transition. This ensures that all these
@@ -63,12 +107,16 @@ hermetic_genrule(
     cmd = """
         $(location :hello_world_linux_x86_64) > $@
         $(location :mybin_dynamic_linux_x86_64) >> $@
+        $(location :mybin_fully_static_linux_x86_64) >> $@
         $(location :mybin_static_linux_x86_64) >> $@
         $(location :openssl_client_linux_x86_64) >> $@
+        $(location :cpp_linux_x86_64) >> $@
     """,
     tools = [
+        ":cpp_linux_x86_64",
         ":hello_world_linux_x86_64",
         ":mybin_dynamic_linux_x86_64",
+        ":mybin_fully_static_linux_x86_64",
         ":mybin_static_linux_x86_64",
         ":mylib_linux_x86_64",
         ":openssl_client_linux_x86_64",
@@ -101,6 +149,18 @@ cc_library(
 )
 
 cc_binary(
+    name = "mybin_full_static_android",
+    srcs = [
+        "bin.c",
+        "lib.h",
+    ],
+    features = ["fully_static_link"],
+    linkstatic = True,
+    target_compatible_with = ["@platforms//os:android"],
+    deps = [":mylib_android"],
+)
+
+cc_binary(
     name = "mybin_static_android",
     srcs = [
         "bin.c",
@@ -128,6 +188,7 @@ android_filegroup(
     srcs = [
         ":hello_world_android",
         ":mybin_dynamic_android",
+        ":mybin_full_static_android",
         ":mybin_static_android",
         ":mylib_android",
     ],
@@ -140,6 +201,7 @@ android_filegroup(
     srcs = [
         ":hello_world_android",
         ":mybin_dynamic_android",
+        ":mybin_full_static_android",
         ":mybin_static_android",
         ":mylib_android",
     ],

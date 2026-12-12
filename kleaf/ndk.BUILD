@@ -12,14 +12,67 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-package(default_visibility = ["//visibility:public"])
+load("@bazel_skylib//lib:paths.bzl", "paths")
+
+_TRIPLES = [paths.basename(path) for path in glob(
+    ["toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/*"],
+    exclude_directories = 0,
+)]
+
+_SYSROOT_TRIPLE_COMMON_FILES = [
+    "libc.a",
+    "libdl.a",
+    "libm.a",
+    # Installed r30-beta2 keeps the static startup object at the triple root.
+    "crtbegin_static.o",
+]
+
+_SYSROOT_TRIPLE_LEVEL_FILES = [
+    "libc.so",
+    "libdl.so",
+    "libm.so",
+    "crtbegin_dynamic.o",
+    "crtend_android.o",
+]
 
 filegroup(
-    name = "sysroot",
+    name = "sysroot_dir",
+    srcs = ["toolchains/llvm/prebuilt/linux-x86_64/sysroot"],
+    visibility = ["@kleaf_clang_toolchain//:__subpackages__"],
+)
+
+filegroup(
+    name = "sysroot_include",
     srcs = glob(
-        [
-            "toolchains/llvm/prebuilt/linux-x86_64/sysroot/**",
-        ],
+        ["toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/**"],
         allow_empty = False,
     ),
+    visibility = ["//visibility:private"],
 )
+
+[filegroup(
+    name = "sysroot_{}_common".format(triple),
+    srcs = [
+        "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/{}/{}".format(triple, filename)
+        for filename in _SYSROOT_TRIPLE_COMMON_FILES
+    ],
+    visibility = ["//visibility:private"],
+) for triple in _TRIPLES]
+
+[filegroup(
+    name = "sysroot_{}{}_files".format(triple, level),
+    srcs = [
+        "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/{}/{}/{}".format(triple, level, filename)
+        for filename in _SYSROOT_TRIPLE_LEVEL_FILES
+    ] + [
+        ":sysroot_{}_common".format(triple),
+        ":sysroot_include",
+    ],
+    visibility = ["@kleaf_clang_toolchain//:__subpackages__"],
+) for triple in _TRIPLES for level in [
+    paths.basename(path)
+    for path in glob(
+        ["toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/{}/*".format(triple)],
+        exclude_directories = 0,
+    )
+]]

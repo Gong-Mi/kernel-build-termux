@@ -17,6 +17,8 @@
 load("@bazel_skylib//lib:shell.bzl", "shell")
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 
+visibility("//build/kernel/kleaf/impl/...")
+
 _FLOCK_FD = 0x41F  # KLF
 
 def _get_flock_cmd(ctx):
@@ -125,6 +127,11 @@ def _get_step(ctx, common_config_tags, symlink_name):
 
             rm -f "${{KLEAF_CONFIG_TAGS_TMP}}"
             unset KLEAF_CONFIG_TAGS_TMP
+
+            # Append more HOSTLDFLAGS/HOSTRUSTFLAGS now that OUT_DIR changes. Binaries built with these flags
+            # can be executed with or without the sandbox.
+            kleaf_internal_eval_ldflags
+            kleaf_internal_eval_rust_flags
 
             {flock_pre_cmd}
         """.format(

@@ -1,7 +1,8 @@
 """Rules for defining a native cc_library based on a kernel's UAPI headers."""
 
-load(":hermetic_toolchain.bzl", "hermetic_toolchain")
+load("@rules_cc//cc:defs.bzl", "cc_library")
 load("//build/kernel/kleaf/impl:common_providers.bzl", "KernelBuildUapiInfo")
+load(":hermetic_toolchain.bzl", "hermetic_toolchain")
 
 visibility("//build/kernel/kleaf/...")
 
@@ -34,7 +35,7 @@ def _kernel_unarchived_uapi_headers_impl(ctx):
         inputs = [input_tar],
         outputs = [out_dir],
         tools = hermetic_tools.deps,
-        progress_message = "Unpacking UAPI headers {}".format(ctx.label),
+        progress_message = "Unpacking UAPI headers %{label}",
         command = command,
     )
 
@@ -96,7 +97,7 @@ def kernel_uapi_headers_cc_library(name, kernel_build):
     )
 
     # Header-only library build will not invoke any toolchain
-    native.cc_library(
+    cc_library(
         name = name,
         hdrs = [":" + unarchived_headers_rule],
         includes = [unarchived_headers_rule],

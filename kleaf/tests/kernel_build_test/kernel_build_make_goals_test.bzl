@@ -52,8 +52,8 @@ def _create_make_goals_test(kgdb_value = False, force_vmlinux = False, additiona
     return analysistest.make(
         impl = _make_goals_test_impl,
         config_settings = {
-            "@//build/kernel/kleaf:kgdb": kgdb_value,
-            "@//build/kernel/kleaf/impl:force_add_vmlinux": force_vmlinux,
+            str(Label("//build/kernel/kleaf:kgdb")): kgdb_value,
+            str(Label("//build/kernel/kleaf/impl:force_add_vmlinux")): force_vmlinux,
         },
         attrs = {
             "must_have_make_goals": attr.string_list(allow_empty = True),
@@ -84,7 +84,6 @@ def kernel_build_make_goals_test(name):
     # Test the fallback (MAKE_GOALS) from config file.
     kernel_build(
         name = name + "_build_from_config",
-        build_config = "build.config.fake",
         outs = [],
         tags = ["manual"],
     )
@@ -92,7 +91,6 @@ def kernel_build_make_goals_test(name):
     # Test by setting the goals from kernel build rule.
     kernel_build(
         name = name + "_build_from_rule",
-        build_config = "build.config.fake",
         make_goals = [
             "GOAL_FROM_RULE_1",
             "GOAL_FROM_RULE_2",

@@ -1,27 +1,8 @@
 # Kleaf - Building Android Kernels with Bazel
 
-## Background
+[TOC]
 
-The canonical way to
-[build Android kernels](https://source.android.com/setup/build/building-kernels)
-is with
-[`build/build.sh`](https://android.googlesource.com/kernel/build/+/refs/heads/main/build.sh).
-While proven and robust, `build.sh` exposes users, kernel engineers and kernel
-build engineers to issues that are hard to resolve within the current
-implementation. Hence, alternative approaches of building Android Kernels are
-being researched. This project aims to implement Android Kernel builds with
-[Bazel](https://bazel.build/) while preserving all relevant features that make
-`build.sh` so well accepted in the Android ecosystem. Bazel has been chosen as
-the
-[future build system for the Android platform](https://opensource.googleblog.com/2020/11/welcome-android-open-source-project.html).
-
-## Using Kleaf
-
-As of today, *Kleaf* does not support the same feature set as `build/build.sh`.
-Nevertheless, some targets work and can be exercised. In particular this might
-be helpful to evaluate any future infrastructure integrations.
-
-### Prerequisites
+## Prerequisites
 
 There are no additional host dependencies. The Bazel toolchain and environment
 are provided through `repo sync`. The corresponding entries are in the kernel
@@ -37,7 +18,7 @@ but this creates a dependency on that particular checked out workspace if used
 across workspaces and also adds additional executables from `tools/` to `PATH`.
 Hence, this method is not recommended.)
 
-### Running a build
+## Running a build
 
 Android Common Kernels define at least a 'kernel' rule as part of the build
 definition in the `common/` subdirectory. Building just a kernel is therefore as
@@ -74,7 +55,7 @@ discovered via bazel's `query` subcommand:
 $ bazel query "kind('py_binary', //common:*)"
 ```
 
-### Distribution
+## Distribution
 
 Copy build artifacts to `DIST_DIR` for distribution by running the following
 command.
@@ -84,15 +65,15 @@ $ tools/bazel run //common:kernel_dist
 ```
 
 You may override the destination of distribution directory in the command line
-via the `--dist_dir` argument. The `--dist_dir` is an
-argument to the `copy_to_dist_dir` script, not to Bazel. Hence, put them after 
-the `--` delimiter.
+via the `--destdir` argument. The `--destdir` is an
+argument to the `pkg_install` script, not to Bazel. Hence,
+put them after the `--` delimiter.
 
 ```shell
-$ tools/bazel run //common:kernel_dist -- --dist_dir=out/dist
+$ tools/bazel run //common:kernel_dist -- --destdir=out/dist
 ```
 
-#### Cloud Android
+### Cloud Android
 
 ```shell
 $ tools/bazel run //common-modules/virtual-device:virtual_device_x86_64_dist
@@ -113,13 +94,6 @@ kernel_build(
     build_config = "common/build.config.gki.aarch64",
     srcs = glob(["**"]),
 )
-```
-
-`bazel build kernel` is then comparable the equivalent `build/build.sh`
-invocation (though limited to the currently available features in *Kleaf*):
-
-```
- $ BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh
 ```
 
 The `kernel_module()` macro defines a kernel module target. Example:
@@ -148,10 +122,7 @@ See [API Reference and Documentation for all rules](api_reference.md)
 
 ## Availability
 
-Current plans are to make *Kleaf* available for Android 13 and later kernels. As
-of now (Jul 2021), these are `android13-5.10` and `android-mainline`. During
-development, `android-mainline` will usually work, while `android13-5.10` might
-occasionally be broken or missing latest backports.
+*Kleaf* is available for Android 13 and later kernels.
 
 ## FAQ
 
@@ -166,11 +137,6 @@ Yes! `build.config` files still describe the build environment. Though they get
 treated as hermetic input. Further, some features might not be supported yet or
 never will be as they do not make sense in a Bazel-based build (e.g.
 `SKIP_MRPROPER` is implicit).
-
-**Question:** When will it be available?
-
-Plans are to support Bazel-based Android Kernel builds with Android 13, that is
-on `android13-*` or later kernel branches.
 
 **Question:** Why the name "*Kleaf*"?
 

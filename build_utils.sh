@@ -14,14 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# TODO(b/266980402): remove it
-# rel_path <to> <from>
-# Generate relative directory path to reach directory <to> from <from>
-function rel_path() {
-  echo "ERROR: rel_path is deprecated. For Kleaf builds, use 'realpath $1 --relative-to $2' instead." >&2
-  exit 1
-}
-
 # $1 directory of kernel modules ($1/lib/modules/x.y)
 # $2 flags to pass to depmod
 # $3 kernel version
@@ -136,15 +128,25 @@ function create_modules_order_lists() {
       local modules_list_filter=$(mktemp)
 
       # Remove all lines starting with "#" (comments)
-      # Exclamation point makes interpreter ignore the exit code under set -e
-      ! grep -v "^#" ${mod_list_file} > ${modules_list_filter}
+      # "|| true" ignores the exit code under set -e
+      grep -v "^#" ${mod_list_file} > ${modules_list_filter} \
+        || true
 
       # Append a new line at the end of file
       # If file doesn't end in newline the last module is skipped from filter
       echo >> ${modules_list_filter}
 
+      # Empty lines does not work properly with grep so remove them
+      sed -n '/^.\+$/p' -i ${modules_list_filter} \
+        || true
+
+      # To eliminate ambiguity of flatten KO basenames change them to regexps for KO pathnames
+      sed 's@^\([0-9a-zA-Z_\-]\+\)\.ko$@^\\(.*/\\)\\?\1\\.ko$@' -i ${modules_list_filter} \
+        || true
+
       # grep the modules.order for any KOs in the modules list
-      ! grep -w -f ${modules_list_filter} ${tmp_modules_order_file} > ${dest_file}
+      grep -f ${modules_list_filter} ${tmp_modules_order_file} > ${dest_file} \
+        || true
 
       rm -f ${modules_list_filter}
     fi
@@ -153,11 +155,36 @@ function create_modules_order_lists() {
   rm -f ${tmp_modules_order_file}
 }
 
+
+# $1 LIST <File to be copied to staging dir>
+# $2 STAGING_DIR <staging dir>
+# $3 DESTINATION_NAME <Final base name for the file>
+# $4 WHAT_MESSAGE <Purpose of the file>
+function copy_file_to_staging() {
+  local list_file=$1
+  local dest_dir=$2
+  local final_base_name=$3
+  local what=$4
+  if [ -n "${list_file}" ]; then
+    # Need to make sure we can find the file.
+    if [[ -f "${ROOT_DIR}/${list_file}" ]]; then
+      list_file="${ROOT_DIR}/${list_file}"
+    elif [[ "${list_file}" != /* ]]; then
+      echo "ERROR: ${what} must be an absolute path or relative to ${ROOT_DIR}: ${list_file}" >&2
+      exit 1
+    elif [[ ! -f "${list_file}" ]]; then
+      echo "ERROR: Failed to find ${what}: ${modules_blocklist_file}" >&2
+      exit 1
+    fi
+    cp ${list_file} ${dest_dir}/${final_base_name}
+  fi
+}
+
 # $1 MODULES_LIST, <File contains the list of modules that should go in the ramdisk>
 # $2 MODULES_STAGING_DIR    <The directory to look for all the compiled modules>
 # $3 IMAGE_STAGING_DIR  <The destination directory in which MODULES_LIST is
 #                        expected, and it's corresponding modules.* files>
-# $4 MODULES_BLOCKLIST, <File contains the list of modules to prevent from loading>
+# $4 MODULES_BLOCKLIST <File contains the list of modules to prevent from loading>
 # $5 MODULES_RECOVERY_LIST <File contains the list of modules that should go in
 #                           the ramdisk but should only be loaded when booting
 #                           into recovery.
@@ -173,6 +200,7 @@ function create_modules_order_lists() {
 #                          be passed as an empty string to ensure that the
 #                          depmod flags are assigned correctly.>
 # $7 flags to pass to depmod
+# $8 MODULES_LOAD <File contains the list of modules to load>
 function create_modules_staging() {
   local modules_list_file=$1
   local src_dir=$(echo $2/lib/modules/*)
@@ -183,6 +211,7 @@ function create_modules_staging() {
   local modules_recovery_list_file=$5
   local modules_charger_list_file=$6
   local depmod_flags=$7
+  local modules_load_file=$8
 
   rm -rf ${dest_dir}
   mkdir -p ${dest_dir}/kernel
@@ -222,7 +251,7 @@ function create_modules_staging() {
         else
           # We need to fail here; otherwise, you risk the module(s) not getting
           # included in modules.load.
-          echo "Failed to find ${modules_order_file}" >&2
+          echo "ERROR: Failed to find ${modules_order_file}" >&2
           exit 1
         fi
       done
@@ -240,29 +269,22 @@ function create_modules_staging() {
       -exec ${OBJCOPY:-${CROSS_COMPILE}objcopy} --strip-debug {} \;
   fi
 
-  # create_modules_order_lists() will overwrite modules.order if MODULES_LIST is
-  # set.
+  # create_modules_order_lists() will overwrite modules.order if MODULES_LIST
+  # is set. If we are not trimming unused modules, then backup the original
+  # modules.order file first kVso we can restore it later once the modules.load
+  # file is generated. This allows us to account for all the modules that were
+  # compiled for later use of the staging archive.
+  if [ -z "${TRIM_UNUSED_MODULES}" ]; then
+    cp -f ${dest_dir}/modules.order ${dest_dir}/modules.order.orig
+  fi
   create_modules_order_lists "${modules_list_file:-""}" "${modules_recovery_list_file:-""}" \
 	                     "${modules_charger_list_file:-""}" ${dest_dir}/modules.order
 
-  if [ -n "${modules_blocklist_file}" ]; then
-    # Need to make sure we can find modules_blocklist_file from the staging dir
-    if [[ -f "${ROOT_DIR}/${modules_blocklist_file}" ]]; then
-      modules_blocklist_file="${ROOT_DIR}/${modules_blocklist_file}"
-    elif [[ "${modules_blocklist_file}" != /* ]]; then
-      echo "modules blocklist must be an absolute path or relative to ${ROOT_DIR}: ${modules_blocklist_file}"
-      exit 1
-    elif [[ ! -f "${modules_blocklist_file}" ]]; then
-      echo "Failed to find modules blocklist: ${modules_blocklist_file}"
-      exit 1
-    fi
+  copy_file_to_staging "${modules_blocklist_file}" "${dest_dir}" "modules.blocklist" "modules blocklist"
 
-    cp ${modules_blocklist_file} ${dest_dir}/modules.blocklist
-  fi
+  copy_file_to_staging "${modules_load_file}" "${dest_dir}" "modules.load" "modules load"
 
   if [ -n "${TRIM_UNUSED_MODULES}" ]; then
-    echo "========================================================"
-    echo " Trimming unused modules"
     local used_blocklist_modules=$(mktemp)
     if [ -f ${dest_dir}/modules.blocklist ]; then
       # TODO: the modules blocklist could contain module aliases instead of the filename
@@ -306,9 +328,19 @@ function create_modules_staging() {
       else
         run_depmod ${dest_stage} "${depmod_flags}" "${version}" "${mod_order_filepath}"
       fi
-      cp ${mod_order_filepath} ${mod_load_filepath}
+      # Do not override the modules.load file when provided.
+      if [ ! -f ${mod_load_filepath} ]; then
+        cp ${mod_order_filepath} ${mod_load_filepath}
+      fi
     fi
   done
+
+  if [ -z "${TRIM_UNUSED_MODULES}" ]; then
+    # Restore the original modules.order file if we didn't trim the unused
+    # modules. This allows us to account for all the modules that were compiled
+    # for later use of the staging archive.
+    mv -f ${dest_dir}/modules.order.orig ${dest_dir}/modules.order
+  fi
 }
 
 function build_flattened_dlkm_image() {
@@ -347,6 +379,9 @@ function build_flattened_dlkm_image() {
   # Copy the flattened version of modules.load to the dist directory to be
   # consistent with the non-flattened output.
   cp ${staging_dir}/flatten/lib/modules/modules.load ${dist_dir}/${image_type}_dlkm.flatten.modules.load
+  if [[ -n $(find ${staging_dir} -name "modules.blocklist") ]]; then
+    cp $(find ${staging_dir} -name "modules.blocklist") ${staging_dir}/flatten/lib/modules
+  fi
 
   build_image "${staging_dir}/flatten" "${props_file}" \
   "${dist_dir}/${image_name}" /dev/null
@@ -354,16 +389,13 @@ function build_flattened_dlkm_image() {
 }
 
 function build_system_dlkm() {
-  echo "========================================================"
-  echo " Creating system_dlkm image"
-
   rm -rf ${SYSTEM_DLKM_STAGING_DIR}
   # MODULES_[RECOVERY_LIST|CHARGER]_LIST should not influence system_dlkm, as
   # GKI modules are not loaded when booting into either recovery or charger
   # modes, so do not consider them, and pass empty strings instead.
   create_modules_staging "${SYSTEM_DLKM_MODULES_LIST:-${MODULES_LIST}}" "${MODULES_STAGING_DIR}" \
     ${SYSTEM_DLKM_STAGING_DIR} "${SYSTEM_DLKM_MODULES_BLOCKLIST:-${MODULES_BLOCKLIST}}" \
-    "" "" "-e"
+    "" "" "-e" "${SYSTEM_DLKM_MODULES_LOAD}"
 
   local system_dlkm_root_dir=$(echo ${SYSTEM_DLKM_STAGING_DIR}/lib/modules/*)
   cp ${system_dlkm_root_dir}/modules.load ${DIST_DIR}/system_dlkm.modules.load
@@ -376,7 +408,7 @@ function build_system_dlkm() {
 
   local system_dlkm_default_fs_type="ext4"
   if [[ "${SYSTEM_DLKM_FS_TYPE}" != "ext4" && "${SYSTEM_DLKM_FS_TYPE}" != "erofs" ]]; then
-    echo "WARNING: Invalid SYSTEM_DLKM_FS_TYPE = ${SYSTEM_DLKM_FS_TYPE}"
+    echo "WARNING: Invalid SYSTEM_DLKM_FS_TYPE = ${SYSTEM_DLKM_FS_TYPE}" >&2
     SYSTEM_DLKM_FS_TYPE="${system_dlkm_default_fs_type}"
     echo "INFO: Defaulting SYSTEM_DLKM_FS_TYPE to ${SYSTEM_DLKM_FS_TYPE}"
   fi
@@ -401,10 +433,10 @@ function build_system_dlkm() {
     if [[ -f "${ROOT_DIR}/${system_dlkm_props_file}" ]]; then
       system_dlkm_props_file="${ROOT_DIR}/${system_dlkm_props_file}"
     elif [[ "${system_dlkm_props_file}" != /* ]]; then
-      echo "SYSTEM_DLKM_PROPS must be an absolute path or relative to ${ROOT_DIR}: ${system_dlkm_props_file}"
+      echo "ERROR: SYSTEM_DLKM_PROPS must be an absolute path or relative to ${ROOT_DIR}: ${system_dlkm_props_file}" >&2
       exit 1
     elif [[ ! -f "${system_dlkm_props_file}" ]]; then
-      echo "Failed to find SYSTEM_DLKM_PROPS: ${system_dlkm_props_file}"
+      echo "ERROR: Failed to find SYSTEM_DLKM_PROPS: ${system_dlkm_props_file}" >&2
       exit 1
     fi
   fi
@@ -454,6 +486,10 @@ function build_system_dlkm() {
   done
 
   # Archive system_dlkm_staging_dir
+  if [ -n "${SYSTEM_DLKM_EXTRA_ARCHIVE_FILES}" ]; then
+    # Don't quote because this contains multiple tokens
+    cp ${SYSTEM_DLKM_EXTRA_ARCHIVE_FILES} -t "${SYSTEM_DLKM_STAGING_DIR}"
+  fi
   tar -czf "${DIST_DIR}/system_dlkm_staging_archive.tar.gz" -C "${SYSTEM_DLKM_STAGING_DIR}" .
 }
 
@@ -461,11 +497,9 @@ function build_system_dlkm() {
 function build_vendor_dlkm() {
   local vendor_dlkm_archive=$1
 
-  echo "========================================================"
-  echo " Creating vendor_dlkm image"
-
   create_modules_staging "${VENDOR_DLKM_MODULES_LIST}" "${MODULES_STAGING_DIR}" \
-    "${VENDOR_DLKM_STAGING_DIR}" "${VENDOR_DLKM_MODULES_BLOCKLIST}"
+    "${VENDOR_DLKM_STAGING_DIR}" "${VENDOR_DLKM_MODULES_BLOCKLIST}" "" "" "" \
+    "${VENDOR_DLKM_MODULES_LOAD}"
 
   local vendor_dlkm_modules_root_dir=$(echo ${VENDOR_DLKM_STAGING_DIR}/lib/modules/*)
   local vendor_dlkm_modules_load=${vendor_dlkm_modules_root_dir}/modules.load
@@ -487,28 +521,38 @@ function build_vendor_dlkm() {
 
   local vendor_dlkm_default_fs_type="ext4"
   if [[ "${VENDOR_DLKM_FS_TYPE}" != "ext4" && "${VENDOR_DLKM_FS_TYPE}" != "erofs" ]]; then
-    echo "WARNING: Invalid VENDOR_DLKM_FS_TYPE = ${VENDOR_DLKM_FS_TYPE}"
+    echo "WARNING: Invalid VENDOR_DLKM_FS_TYPE = ${VENDOR_DLKM_FS_TYPE}" >&2
     VENDOR_DLKM_FS_TYPE="${vendor_dlkm_default_fs_type}"
     echo "INFO: Defaulting VENDOR_DLKM_FS_TYPE to ${VENDOR_DLKM_FS_TYPE}"
   fi
 
   if [ -z "${VENDOR_DLKM_PROPS}" ]; then
     vendor_dlkm_props_file="$(mktemp)"
-    echo -e "vendor_dlkm_fs_type=${VENDOR_DLKM_FS_TYPE}\n" >> ${vendor_dlkm_props_file}
+    vendor_dlkm_file_contexts="$(mktemp)"
+    echo -e "fs_type=${VENDOR_DLKM_FS_TYPE}\n" >> ${vendor_dlkm_props_file}
     echo -e "use_dynamic_partition_size=true\n" >> ${vendor_dlkm_props_file}
     if [[ "${VENDOR_DLKM_FS_TYPE}" == "ext4" ]]; then
       echo -e "ext_mkuserimg=mkuserimg_mke2fs\n" >> ${vendor_dlkm_props_file}
       echo -e "ext4_share_dup_blocks=true\n" >> ${vendor_dlkm_props_file}
+      echo -e "extfs_rsv_pct=0\n" >> ${vendor_dlkm_props_file}
+      echo -e "journal_size=0\n" >> ${vendor_dlkm_props_file}
     fi
+    echo -e "mount_point=vendor_dlkm\n" >> ${vendor_dlkm_props_file}
+    echo -e "selinux_fc=${vendor_dlkm_file_contexts}\n" >> ${vendor_dlkm_props_file}
+
+    echo -e "/vendor_dlkm(/.*)?                    u:object_r:vendor_file:s0" >> ${vendor_dlkm_file_contexts}
+    echo -e "/vendor_dlkm/lib/modules(/.*)?/.*\.ko u:object_r:vendor_kernel_modules:s0" >> ${vendor_dlkm_file_contexts}
+
+
   else
     vendor_dlkm_props_file="${VENDOR_DLKM_PROPS}"
     if [[ -f "${ROOT_DIR}/${vendor_dlkm_props_file}" ]]; then
       vendor_dlkm_props_file="${ROOT_DIR}/${vendor_dlkm_props_file}"
     elif [[ "${vendor_dlkm_props_file}" != /* ]]; then
-      echo "VENDOR_DLKM_PROPS must be an absolute path or relative to ${ROOT_DIR}: ${vendor_dlkm_props_file}"
+      echo "ERROR: VENDOR_DLKM_PROPS must be an absolute path or relative to ${ROOT_DIR}: ${vendor_dlkm_props_file}" >&2
       exit 1
     elif [[ ! -f "${vendor_dlkm_props_file}" ]]; then
-      echo "Failed to find VENDOR_DLKM_PROPS: ${vendor_dlkm_props_file}"
+      echo "ERROR: Failed to find VENDOR_DLKM_PROPS: ${vendor_dlkm_props_file}"
       exit 1
     fi
   fi
@@ -533,15 +577,15 @@ function build_vendor_dlkm() {
   if [[ ${VENDOR_DLKM_GEN_FLATTEN_IMAGE:-0} == "1" ]]; then
     local vendor_dlkm_flatten_image_name="vendor_dlkm.flatten.img"
 
-    if [ -z "${VENDOR_DLKM_PROPS}" ]; then
-      echo -e "fs_type=${VENDOR_DLKM_FS_TYPE}" >> ${vendor_dlkm_props_file}
-      echo -e "mount_point=vendor_dlkm\n" >> ${vendor_dlkm_props_file}
-    fi
-
   build_flattened_dlkm_image "${vendor_dlkm_flatten_image_name}" "${VENDOR_DLKM_STAGING_DIR}" \
     "${vendor_dlkm_props_file}" "${DIST_DIR}"
 
   generated_images+=(${vendor_dlkm_flatten_image_name})
+  fi
+
+  if [ -z "${VENDOR_DLKM_PROPS}" ]; then
+    rm ${vendor_dlkm_props_file}
+    rm ${vendor_dlkm_file_contexts}
   fi
 
   for image in "${generated_images[@]}"
@@ -558,12 +602,47 @@ function build_vendor_dlkm() {
   fi
 }
 
+function build_super() {
+  local super_props_file="${DIST_DIR}/super_image.props"
+  local dynamic_partitions=""
+
+  if [ -z "$SUPER_IMAGE_SIZE" ]; then
+    echo "ERROR: SUPER_IMAGE_SIZE must be set" >&2
+    exit 1
+  fi
+  local group_size="$((SUPER_IMAGE_SIZE - 0x400000))"
+  cat << EOF >> "$super_props_file"
+lpmake=lpmake
+super_metadata_device=super
+super_block_devices=super
+super_super_device_size=${SUPER_IMAGE_SIZE}
+super_partition_size=${SUPER_IMAGE_SIZE}
+super_partition_groups=kb_dynamic_partitions
+super_kb_dynamic_partitions_group_size=${group_size}
+EOF
+
+  if [[ -n "${SYSTEM_DLKM_IMAGE}" ]]; then
+    echo -e "system_dlkm_image=${SYSTEM_DLKM_IMAGE}" >> "$super_props_file"
+    dynamic_partitions="${dynamic_partitions} system_dlkm"
+  fi
+  if [[ -n "${VENDOR_DLKM_IMAGE}" ]]; then
+    echo -e "vendor_dlkm_image=${VENDOR_DLKM_IMAGE}" >> "$super_props_file"
+    dynamic_partitions="${dynamic_partitions} vendor_dlkm"
+  fi
+
+  echo -e "dynamic_partition_list=${dynamic_partitions}" >> "$super_props_file"
+  echo -e "super_kb_dynamic_partitions_partition_list=${dynamic_partitions}" >> "$super_props_file"
+
+  build_super_image -v "$super_props_file" "${DIST_DIR}/super.img"
+  rm -f "$super_props_file"
+}
+
 function check_mkbootimg_path() {
   if [ -z "${MKBOOTIMG_PATH}" ]; then
     MKBOOTIMG_PATH="tools/mkbootimg/mkbootimg.py"
   fi
   if [ ! -f "${MKBOOTIMG_PATH}" ]; then
-    echo "mkbootimg.py script not found. MKBOOTIMG_PATH = ${MKBOOTIMG_PATH}"
+    echo "ERROR: mkbootimg.py script not found. MKBOOTIMG_PATH = ${MKBOOTIMG_PATH}" >&2
     exit 1
   fi
 }
@@ -585,6 +664,10 @@ function build_boot_images() {
   if [ -n "${KERNEL_CMDLINE}" ]; then
     MKBOOTIMG_ARGS+=("--cmdline" "${KERNEL_CMDLINE}")
   fi
+  # TODO: b/236012223 - [Kleaf] Migrate all build configs to BUILD.bazel
+  #
+  # These *_OFFSET variables should be migrated to be specified as attributes
+  # for the kernel_images() macro.
   if [ -n "${TAGS_OFFSET}" ]; then
     MKBOOTIMG_ARGS+=("--tags_offset" "${TAGS_OFFSET}")
   fi
@@ -601,12 +684,7 @@ function build_boot_images() {
   DTB_FILE_LIST=$(find ${DIST_DIR} -name "*.dtb" | sort)
   if [ -n "${DTB_IMAGE}" ]; then
     MKBOOTIMG_ARGS+=("--dtb" "${DTB_IMAGE}")
-  elif [ -z "${DTB_FILE_LIST}" ]; then
-    if [ -z "${SKIP_VENDOR_BOOT}" ]; then
-      echo "No *.dtb files found in ${DIST_DIR}"
-      exit 1
-    fi
-  else
+  elif [ -n "${DTB_FILE_LIST}" ]; then
     cat $DTB_FILE_LIST > ${DIST_DIR}/dtb.img
     MKBOOTIMG_ARGS+=("--dtb" "${DIST_DIR}/dtb.img")
   fi
@@ -621,18 +699,17 @@ function build_boot_images() {
       rm -f "${VENDOR_RAMDISK_CPIO}"
       for vendor_ramdisk_binary in ${VENDOR_RAMDISK_BINARY}; do
         if ! [ -f "${vendor_ramdisk_binary}" ]; then
-          echo "Unable to locate vendor ramdisk ${vendor_ramdisk_binary}."
+          echo "ERROR: Unable to locate vendor ramdisk ${vendor_ramdisk_binary}." >&2
           exit 1
         fi
         if ${DECOMPRESS_GZIP} "${vendor_ramdisk_binary}" 2>/dev/null >> "${VENDOR_RAMDISK_CPIO}"; then
-          echo "${vendor_ramdisk_binary} is GZIP compressed"
+          :
         elif ${DECOMPRESS_LZ4} "${vendor_ramdisk_binary}" 2>/dev/null >> "${VENDOR_RAMDISK_CPIO}"; then
-          echo "${vendor_ramdisk_binary} is LZ4 compressed"
+          :
         elif cpio -t < "${vendor_ramdisk_binary}" &>/dev/null; then
-          echo "${vendor_ramdisk_binary} is plain CPIO archive"
           cat "${vendor_ramdisk_binary}" >> "${VENDOR_RAMDISK_CPIO}"
         else
-          echo "Unable to identify type of vendor ramdisk ${vendor_ramdisk_binary}"
+          echo "ERROR: Unable to identify type of vendor ramdisk ${vendor_ramdisk_binary}" >&2
           rm -f "${VENDOR_RAMDISK_CPIO}"
           exit 1
         fi
@@ -669,28 +746,44 @@ function build_boot_images() {
   fi
 
   if [ -z "${HAS_RAMDISK}" ] && [ -z "${SKIP_VENDOR_BOOT}" ]; then
-    echo "No ramdisk found. Please provide a GKI and/or a vendor ramdisk."
+    echo "ERROR: No ramdisk found. Please provide a GKI and/or a vendor ramdisk." >&2
     exit 1
+  fi
+
+  MKBOOTFS_ARGS=()
+  if [ -n "${VENDOR_RAMDISK_DEV_NODES}" ]; then
+    for vendor_ramdisk_dev_nodes in ${VENDOR_RAMDISK_DEV_NODES}; do
+      MKBOOTFS_ARGS+=("-n" "${vendor_ramdisk_dev_nodes}")
+    done
   fi
 
   if [ -n "${SKIP_UNPACKING_RAMDISK}" ] && [ -e "${VENDOR_RAMDISK_BINARY}" ]; then
     cp "${VENDOR_RAMDISK_BINARY}" "${DIST_DIR}/ramdisk.${RAMDISK_EXT}"
-  elif [ "${#MKBOOTIMG_RAMDISK_DIRS[@]}" -gt 0 ]; then
+  elif [ "${#MKBOOTIMG_RAMDISK_DIRS[@]}" -gt 0 ] || [ "${#MKBOOTFS_ARGS[@]}" -gt 0 ]; then
     MKBOOTIMG_RAMDISK_CPIO="${MKBOOTIMG_STAGING_DIR}/ramdisk.cpio"
-    mkbootfs "${MKBOOTIMG_RAMDISK_DIRS[@]}" >"${MKBOOTIMG_RAMDISK_CPIO}"
+    mkbootfs "${MKBOOTIMG_RAMDISK_DIRS[@]}" "${MKBOOTFS_ARGS[@]}" >"${MKBOOTIMG_RAMDISK_CPIO}"
     ${RAMDISK_COMPRESS} "${MKBOOTIMG_RAMDISK_CPIO}" >"${DIST_DIR}/ramdisk.${RAMDISK_EXT}"
   fi
 
   if [ -n "${BUILD_BOOT_IMG}" ]; then
     if [ ! -f "${DIST_DIR}/$KERNEL_BINARY" ]; then
-      echo "kernel binary(KERNEL_BINARY = $KERNEL_BINARY) not present in ${DIST_DIR}"
+      echo "ERROR: kernel binary(KERNEL_BINARY = $KERNEL_BINARY) not present in ${DIST_DIR}" >&2
       exit 1
     fi
     MKBOOTIMG_ARGS+=("--kernel" "${DIST_DIR}/${KERNEL_BINARY}")
   fi
 
   if [ "${BOOT_IMAGE_HEADER_VERSION}" -ge "4" ]; then
-    if [ -n "${VENDOR_BOOTCONFIG}" ]; then
+    if [ -n "${VENDOR_BOOTCONFIG_FILE}" ]; then
+      if [ -n "${VENDOR_BOOTCONFIG}" ]; then
+        echo "ERROR: vendor_boot_image.vendor_bootconfig is set. " >&2
+        echo "    Please delete the deprecated VENDOR_BOOTCONFIG variable." >&2
+        exit 1
+      fi
+      MKBOOTIMG_ARGS+=("--vendor_bootconfig" "${VENDOR_BOOTCONFIG_FILE}")
+      KERNEL_VENDOR_CMDLINE+=" bootconfig"
+    elif [ -n "${VENDOR_BOOTCONFIG}" ]; then
+      echo "WARNING: VENDOR_BOOTCONFIG is deprecated. Use vendor_boot_image.vendor_bootconfig instead." >&2
       for PARAM in ${VENDOR_BOOTCONFIG}; do
         echo "${PARAM}"
       done >"${DIST_DIR}/vendor-bootconfig.img"
@@ -747,14 +840,10 @@ function build_boot_images() {
   "${MKBOOTIMG_PATH}" "${MKBOOTIMG_ARGS[@]}"
 
   if [ -n "${BUILD_BOOT_IMG}" -a -f "${DIST_DIR}/${BOOT_IMAGE_FILENAME}" ]; then
-    echo "boot image created at ${DIST_DIR}/${BOOT_IMAGE_FILENAME}"
-
     if [ -n "${AVB_SIGN_BOOT_IMG}" ]; then
       if [ -n "${AVB_BOOT_PARTITION_SIZE}" ] \
           && [ -n "${AVB_BOOT_KEY}" ] \
           && [ -n "${AVB_BOOT_ALGORITHM}" ]; then
-        echo "Signing ${BOOT_IMAGE_FILENAME}..."
-
         if [ -z "${AVB_BOOT_PARTITION_NAME}" ]; then
           AVB_BOOT_PARTITION_NAME=${BOOT_IMAGE_FILENAME%%.*}
         fi
@@ -766,22 +855,14 @@ function build_boot_images() {
             --algorithm ${AVB_BOOT_ALGORITHM} \
             --key ${AVB_BOOT_KEY}
       else
-        echo "Missing the AVB_* flags. Failed to sign the boot image" 1>&2
+        echo "ERROR: Missing the AVB_* flags. Failed to sign the boot image" 1>&2
         exit 1
       fi
     fi
   fi
-
-  if [ -z "${SKIP_VENDOR_BOOT}" ] \
-    && [ "${BOOT_IMAGE_HEADER_VERSION}" -ge "3" ] \
-    && [ -f "${DIST_DIR}/${VENDOR_BOOT_NAME}" ]; then
-      echo "Created ${VENDOR_BOOT_NAME} at ${DIST_DIR}/${VENDOR_BOOT_NAME}"
-  fi
 }
 
 function make_dtbo() {
-  echo "========================================================"
-  echo " Creating dtbo image at ${DIST_DIR}/dtbo.img"
   (
     cd ${OUT_DIR}
     mkdtimg create "${DIST_DIR}"/dtbo.img ${MKDTIMG_FLAGS} ${MKDTIMG_DTBOS}
@@ -914,7 +995,7 @@ function build_gki_boot_images() {
       # overwritten by the Android platform build to include an accurate SPL.
       # Note, the certified GKI release builds will not include the SPL
       # property.
-      local spl_month=$((($(date +'%-m') + 3) % 12))
+      local spl_month=$(((($(date +'%-m') - 1 + 3) % 12) + 1))
       local spl_year="$(date +'%Y')"
       if [ $((${spl_month} % 3)) -gt 0 ]; then
         # Round up to the next quarterly platform release (QPR) month
@@ -935,7 +1016,6 @@ function build_gki_boot_images() {
   done
 
   GKI_BOOT_IMG_ARCHIVE="boot-img.tar.gz"
-  echo "Creating ${GKI_BOOT_IMG_ARCHIVE} for" "${images_to_pack[@]}"
   tar -czf "${DIST_DIR}/${GKI_BOOT_IMG_ARCHIVE}" -C "${DIST_DIR}" \
     "${images_to_pack[@]}"
 }
@@ -955,10 +1035,37 @@ function build_gki_artifacts() {
 
 function sort_config() {
   # Normal sort won't work because all the "# CONFIG_.. is not set" would come
-  # before all the "CONFIG_..=m". Use sed to extract the CONFIG_ option and prefix
-  # the line in front of the line to create a key (e.g. CONFIG_.. # CONFIG_.. is not set),
-  # sort, then remove the key
-  sed -E -e 's/.*(CONFIG_[^ =]+).*/\1 \0/' $1 | sort -k1 | cut -F2-
+  # before all the "CONFIG_..=m".
+
+  python3 -c '
+import re, sys
+PATTERN_UNSET=re.compile(r"^# (?P<key>CONFIG_\w+) is not set$")
+PATTERN_SET=re.compile(r"^(?P<key>CONFIG_\w+)=.*$")
+current_lines = {}
+for line in sys.stdin:
+  if not line.strip():
+    # Put new lines at the end. "Z" > "CONFIG_xxx"
+    current_lines["Z"] = line
+    continue
+
+  mo = None
+  for pattern in (PATTERN_UNSET, PATTERN_SET):
+    mo = pattern.match(line)
+    if mo:
+      current_lines[mo.group("key")] = line
+      break
+  if mo:
+    continue
+
+  # conclude section
+  sys.stdout.write("".join(value for _, value in sorted(current_lines.items())))
+  current_lines.clear()
+  sys.stdout.write(line)
+
+# conclude the last section
+sys.stdout.write("".join(value for _, value in sorted(current_lines.items())))
+current_lines.clear()
+' < $1
 }
 
 function menuconfig() {
@@ -974,10 +1081,10 @@ function menuconfig() {
     if [[ -f "${ROOT_DIR}/${FRAGMENT_CONFIG}" ]]; then
       FRAGMENT_CONFIG="${ROOT_DIR}/${FRAGMENT_CONFIG}"
     elif [[ "${FRAGMENT_CONFIG}" != /* ]]; then
-      echo "FRAGMENT_CONFIG must be an absolute path or relative to ${ROOT_DIR}: ${FRAGMENT_CONFIG}"
+      echo "ERROR: FRAGMENT_CONFIG must be an absolute path or relative to ${ROOT_DIR}: ${FRAGMENT_CONFIG}" >&2
       exit 1
     elif [[ ! -f "${FRAGMENT_CONFIG}" ]]; then
-      echo "Failed to find FRAGMENT_CONFIG: ${FRAGMENT_CONFIG}"
+      echo "ERROR: Failed to find FRAGMENT_CONFIG: ${FRAGMENT_CONFIG}" >&2
       exit 1
     fi
   fi
@@ -1020,6 +1127,12 @@ function extract_git_metadata() {
 import sys, json
 js = json.load(sys.stdin)
 key = sys.argv[1]
+if key in js:
+    print(js[key])
+    sys.exit(0)
+# TODO(b/377954908): Inject all local_path_override from Bazel here.
+key = key.replace("external/kleaf~", "external/kleaf")
+key = key.replace("external/kleaf+", "external/kleaf")
 if key in js:
     print(js[key])
 ' "${git_project_candidate}" <<< "${map}")

@@ -1,5 +1,7 @@
 # Resolving Common Errors when Writing Bazel Rules
 
+[TOC]
+
 This document explains how to deal with common errors when
 [building your kernels and drivers with Kleaf](impl.md).
 
@@ -10,7 +12,9 @@ updated, but corresponding Bazel rules aren't.
 
 To fix, check clang version. Specifically, check the attribute
 `toolchain_version` of `kernel_build` against the value in `CLANG_PREBUILT_BIN`
-(usually in `build.config.common` or `build.config.constants`).
+(usually in `build.config.common` or `build.config.constants`). The recommended
+approach is to delete `kernel_build.toolchain_version` and use the default value
+loaded from `build.config.constants`.
 
 Example:
 [CL 1918433](https://android-review.googlesource.com/c/kernel/common/+/1918433/3/BUILD.bazel)
@@ -265,8 +269,8 @@ still see this error, it may be due to left-over directories from builds before
 If you try to `rm -rf out/` and get the above message, this is because Bazel
 removes the write permission on output directories.
 
-Unlike with `build.sh`, it is no longer needed to clean the output
-directory for consistency of build results.
+It is not needed to clean the output directory for consistency of build
+results.
 
 However, if you need to clean the `out/` directory to
 save disk space, you may run `tools/bazel clean`. See
@@ -275,20 +279,17 @@ documentation for the `clean` command
 
 ## cp: <workspace\_root>/out/bazel/output\_user\_root/[...]/execroot/\_\_main\_\_/[...]/[...]_defconfig: Read-only file system {#defconfig-readonly}
 
-This is likely because a previous build from one of the following does not clean
-up the `$ROOT_DIR/$KERNEL_DIR/$DEFCONFIG` file:
+This is likely because a previous `--config=local` build was interrupted and
+did not clean up the `$ROOT_DIR/$KERNEL_DIR/$DEFCONFIG` file.
 
-- A `build.sh` build is interrupted
-- A `--config=local` Bazel build is interrupted
-
-These may cause `POST_DEFCONFIG_CMDS` to not being executed. Or
+This may cause `POST_DEFCONFIG_CMDS` to not be executed. Or
 `POST_DEFCONFIG_CMDS` is not defined to clean up `$DEFCONFIG`.
 
 To restore the workspace to a build-able state, manually delete the generated
 `$DEFCONFIG` file in the source tree.
 
 **HINT**: You may execute the Bazel command with
-`--experimental_strip_sandbox_path` to get a cleaner path of the file that needs
+`--strip_execroot` to get a cleaner path of the file that needs
 to be deleted.
 
 To prevent `--config=local` builds from writing `$DEFCONFIG` into
@@ -334,21 +335,67 @@ ERROR: <...>/BUILD.bazel:5:14: Building external kernel module <...> failed: (Ex
 ```
 
 This is a known issue with `--config=local`. The root cause of the issue is
-unknown. If you see this error, please file a bug with the following
-information:
+unknown.
 
-- Rebuild with
-  `--verbose_failures --debug_cache_dir_conflict=detect --profile=/tmp/command.profile.gz`
-- Record the full build log
-- Provide `/tmp/command.profile.gz`; see
-  [JSON trace profile](https://bazel.build/advanced/performance/json-trace-profile)
+## Build hangs on BTRFS
 
-After filing the bug, you may use one of the methods below to work around the
-issue:
+If your tree is on BTRFS, and your Android kernel source tree contains the
+following patch, building `kernel_build` may hang.
 
-- You may run `tools/bazel clean` and try the build again. You may or may not
-  see the error again afterwards.
-- You may rebuild with `--debug_cache_dir_conflict=resolve`.
+[FROMLIST: kheaders: dereferences the source tree](http://r.android.com/2626404)
+
+This is a known issue:
+
+[Bug 217681 - gen_kheaders.sh gets stuck in an infinite loop](https://bugzilla.kernel.org/show_bug.cgi?id=217681)
+
+You may update your host machine's kernel to a version that includes the following patch
+to fix the problem.
+
+[[PATCH] btrfs: fix infinite directory reads](https://lore.kernel.org/linux-btrfs/c9ceb0e15d92d0634600603b38965d9b6d986b6d.1691923900.git.fdmanana@suse.com/)
+
+You may also use `--workaround_btrfs_b292212788` to work around this issue
+temporarily.
+
+## Build hangs because of another process
+
+If your build hangs with a message like:
+
+```
+Another command (pid=22557) is running. Waiting for it to complete on the server (server_pid=7118)...
+```
+
+The Bazel server has a lock so that it can only handle one bazel command at a
+time.
+
+First, figure out what process 22557 is doing, and what the parent process
+of the process 22557 is. You can do this with `ps`, or by
+examining `/proc/22557`.
+
+Sometimes, the running process (22557) may be a `bazel query` command issued
+by an IDE (e.g. VSCode Bazel plugin). Configure the IDE to make it issue
+`bazel query` commands with the `--preemptible` flag so that the query can be
+interrupted.
+
+See the following links for details.
+
+[Provide the ability to interrupt certain bazel commands (#12524)](https://github.com/bazelbuild/bazel/issues/12524)
+
+[Flag --preemptible](https://bazel.build/reference/command-line-reference#flag--preemptible)
+
+If the running process is issued by your build scripts, adjust your build
+scripts so it does not run multiple `bazel` commands simultaneously.
+
+In some cases, adjusting `--output_base` may be another option. Note that
+choosing a different `--output_base` spawns another Bazel server with different
+build caches. Due to internal mechanics of the Bazel wrapper script, if you
+modify `--output_base`, you may need to adjust `--output_root` as well. Run
+`tools/bazel help kleaf` for details about `--output_root`.
+
+See the following links for details.
+
+[Calling Bazel from scripts](https://bazel.build/run/scripts)
+
+[Flag --output_base](https://bazel.build/reference/command-line-reference#flag--output_base)
 
 ## fatal: not a git repository: '[...]/.git' {#not-git}
 

@@ -16,18 +16,6 @@
 
 visibility("//build/kernel/kleaf/...")
 
-TOOLCHAIN_VERSION_FILENAME = "toolchain_version"
-
-# The suffix of the file in the default outputs of kernel_build that stores
-# the list of `module_outs` for that kernel_build.
-MODULE_OUTS_FILE_SUFFIX = "_modules"
-
-MODULE_SYMVERS_FILE_SUFFIX = "_Module.symvers"
-
-# The output group of the file of a kernel_build that stores
-# the list of `module_outs` for that kernel_build.
-MODULE_OUTS_FILE_OUTPUT_GROUP = "module_outs_file"
-
 # List of images produced by non-x86 kernels.
 DEFAULT_IMAGES = [
     "Image",
@@ -51,3 +39,26 @@ SYSTEM_DLKM_COMMON_OUTS = [
 ]
 
 MODULES_STAGING_ARCHIVE = "modules_staging_dir.tar.gz"
+
+MODULE_ENV_ARCHIVE_SUFFIX = "_module_env.tar.gz"
+
+UNSTRIPPED_MODULES_ARCHIVE = "unstripped_modules.tar.gz"
+
+# Archive emitted by kernel_build that contains the kernel_filegroup
+# definition and extra files.
+FILEGROUP_DEF_BUILD_FRAGMENT_NAME = "filegroup_decl_build_frag.txt"
+FILEGROUP_DEF_ARCHIVE_SUFFIX = "_filegroup_decl.tar.gz"
+
+SIGNED_GKI_ARTIFACTS_ARCHIVE = "signed/boot-img.tar.gz"
+
+DDK_MODULE_SRCS_ALLOWED_EXTENSIONS = [
+    # keep sorted
+    ".S",
+    ".c",
+    ".cmd_shipped",
+    ".h",
+    ".o_shipped",
+    ".rs",
+]
+
+DDK_CONDITIONAL_TRUE = "__kleaf_ddk_conditional_srcs_true_value__"

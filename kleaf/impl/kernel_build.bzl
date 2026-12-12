@@ -19,6 +19,7 @@ load("@bazel_skylib//lib:dicts.bzl", "dicts")
 load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@bazel_skylib//lib:sets.bzl", "sets")
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+load("@kernel_toolchain_info//:dict.bzl", "VARS")
 load(
     "//build/kernel/kleaf/artifact_tests:kernel_test.bzl",
     "kernel_build_test",
@@ -33,9 +34,14 @@ load(
     ":common_providers.bzl",
     "CompileCommandsInfo",
     "CompileCommandsSingleInfo",
+    "DdkHeadersInfo",
+    "DefconfigFragmentsInfo",
+    "DefconfigInfo",
     "GcovInfo",
     "KernelBuildAbiInfo",
     "KernelBuildExtModuleInfo",
+    "KernelBuildFilegroupDeclInfo",
+    "KernelBuildGeneratedHeadersForModuleInfo",
     "KernelBuildInTreeModulesInfo",
     "KernelBuildInfo",
     "KernelBuildMixedTreeInfo",
@@ -43,25 +49,28 @@ load(
     "KernelBuildUapiInfo",
     "KernelBuildUnameInfo",
     "KernelCmdsInfo",
-    "KernelEnvAndOutputsInfo",
+    "KernelConfigInfo",
     "KernelEnvAttrInfo",
     "KernelEnvMakeGoalsInfo",
     "KernelImagesInfo",
+    "KernelSerializedEnvInfo",
     "KernelToolchainInfo",
     "KernelUnstrippedModulesInfo",
+    "ModuleSymversFileInfo",
 )
 load(":compile_commands_utils.bzl", "compile_commands_utils")
 load(
     ":constants.bzl",
     "MODULES_STAGING_ARCHIVE",
-    "MODULE_OUTS_FILE_OUTPUT_GROUP",
-    "MODULE_OUTS_FILE_SUFFIX",
-    "MODULE_SYMVERS_FILE_SUFFIX",
-    "TOOLCHAIN_VERSION_FILENAME",
+    "MODULE_ENV_ARCHIVE_SUFFIX",
+)
+load(
+    ":ddk/ddk_headers.bzl",
+    "ddk_headers_common_impl",
 )
 load(":debug.bzl", "debug")
 load(":file.bzl", "file")
-load(":file_selector.bzl", "file_selector")
+load(":file_selector.bzl", "file_selector", "file_selector_bool")
 load(":gcov_utils.bzl", "gcov_attrs", "get_grab_gcno_step")
 load(":hermetic_toolchain.bzl", "hermetic_toolchain")
 load(":kernel_config.bzl", "kernel_config")
@@ -73,6 +82,7 @@ load(":kgdb.bzl", "kgdb")
 load(":kmi_symbol_list.bzl", _kmi_symbol_list = "kmi_symbol_list")
 load(":modules_prepare.bzl", "modules_prepare")
 load(":raw_kmi_symbol_list.bzl", "raw_kmi_symbol_list")
+load(":rustavailable.bzl", "rustavailable")
 load(":utils.bzl", "kernel_utils", "utils")
 
 visibility("//build/kernel/kleaf/...")
@@ -86,11 +96,15 @@ _kernel_build_internal_outs = [
 _KERNEL_BUILD_OUT_ATTRS = ("outs", "module_outs", "implicit_outs", "module_implicit_outs", "internal_outs")
 _KERNEL_BUILD_MODULE_OUT_ATTRS = ("module_outs", "module_implicit_outs")
 
+_MODULES_PREPARE_ARCHIVE = "modules_prepare_outdir.tar.gz"
+
 def kernel_build(
         name,
-        build_config,
         outs,
+        build_config = None,
+        makefile = None,
         keep_module_symvers = None,
+        keep_dot_config = None,
         srcs = None,
         module_outs = None,
         implicit_outs = None,
@@ -102,23 +116,30 @@ def kernel_build(
         make_goals = None,
         kconfig_ext = None,
         dtstree = None,
-        rewrite_absolute_paths_in_config = None,
         kmi_symbol_list = None,
-        protected_exports_list = None,
-        protected_modules_list = None,
+        protected_module_names_list = None,
         additional_kmi_symbol_lists = None,
         trim_nonlisted_kmi = None,
         kmi_symbol_list_strict_mode = None,
         collect_unstripped_modules = None,
-        enable_interceptor = None,
         kbuild_symtypes = None,
-        toolchain_version = None,
         strip_modules = None,
         module_signing_key = None,
         system_trusted_key = None,
         modules_prepare_force_generate_headers = None,
+        generated_headers_for_module = None,
+        defconfig = None,
+        pre_defconfig_fragments = None,
+        post_defconfig_fragments = None,
         defconfig_fragments = None,
+        check_defconfig = None,
         page_size = None,
+        pack_module_env = None,
+        sanitizers = None,
+        ddk_module_defconfig_fragments = None,
+        ddk_module_headers = None,
+        kcflags = None,
+        clang_autofdo_profile = None,
         **kwargs):
     """Defines a kernel build target with all dependent targets.
 
@@ -127,8 +148,7 @@ def kernel_build(
     via srcs (using a `glob()`). outs declares the output files that are surviving
     the build. The effective output file names will be
     `$(name)/$(output_file)`. Any other artifact is not guaranteed to be
-    accessible after the rule has run. The default `toolchain_version` is defined
-    with the value in `common/build.config.constants`, but can be overriden.
+    accessible after the rule has run.
 
     A few additional labels are generated.
     For example, if name is `"kernel_aarch64"`:
@@ -138,10 +158,75 @@ def kernel_build(
     Args:
         name: The final kernel target name, e.g. `"kernel_aarch64"`.
         build_config: Label of the build.config file, e.g. `"build.config.gki.aarch64"`.
+
+            If it contains no files, the list of constants in `@kernel_toolchain_info` is used. This
+            is `//common:build.config.constants` by default, unless otherwise specified.
+
+            If it contains no files, [`makefile`](#kernel_build-makefile) must be set as the anchor
+            to the directory to run `make`.
+
+        makefile: `Makefile` governing the kernel tree sources (see `srcs`).
+            Example values:
+
+            *   `None` (default): Falls back to the value of `KERNEL_DIR` from `build_config`.
+                `kernel_build()` executes `make` in `KERNEL_DIR`.
+
+                Note: The usage of specifying `KERNEL_DIR` in `build_config` is deprecated and will
+                trigger a warning/error in the future.
+
+            *   `"//common:Makefile"` (most common): the kernel sources are located in
+                `//common`. This means `kernel_build()` executes `make` to build the kernel image
+                and in-tree drivers in `common`.
+
+                This usually replaces `//common:set_kernel_dir_build_config` in your `build_config`;
+                that is, if you set `kernel_build.makefile`, it is likely that you may drop
+                `//common:set_kernel_dir_build_config` from components of
+                `kernel_build.build_config`.
+
+                This replaces `KERNEL_DIR=common` in your `build_config`.
+
+            *   `"@kleaf//common:Makefile"`: If you set up a DDK workspace such that Kleaf
+                tooling and your kernel source tree are located in the `@kleaf` submodule, you
+                should specify the full label in the package.
+            *   the `Makefile` next to the build config:
+
+                For example:
+
+                ```
+                kernel_build(
+                    name = "tuna",
+                    build_config = "//package:build.config.tuna", # the build.config.tuna is in //package
+                    makefile = "//package:Makefile", # so set KERNEL_DIR to "package"
+                )
+                ```
+
+                In this example, `build.config.tuna` is in `//package`. Hence,
+                setting `makefile = "Makefile"` is equivalent to the
+                legacy behavior of not setting `KERNEL_DIR` in `build.config`, and allowing
+                `_setup_env.sh` to decide the value by inferring from the directory containing the
+                build config, which is the `//package`.
+
+            *   `Makefile` in the current package: the kernel sources are in the current package
+                where `kernel_build()` is called.
+
+                For example:
+
+                ```
+                kernel_build(
+                    name = "tuna",
+                    build_config = "build.config.tuna", # the build.config.tuna is in this package
+                    makefile = "Makefile", # so set KERNEL_DIR to this package
+                )
+                ```
+
         kconfig_ext: Label of an external Kconfig.ext file sourced by the GKI kernel.
         keep_module_symvers: If set to True, a copy of the default output `Module.symvers` is kept.
           * To avoid collisions in mixed build distribution packages, the file is renamed
             as `$(name)_Module.symvers`.
+          * Default is False.
+        keep_dot_config: If set to True, a copy of the default output `.config` is kept.
+          * To avoid collisions in mixed build distribution packages, the file is renamed
+            as `$(name)_dot_config`.
           * Default is False.
         srcs: The kernel sources (a `glob()`). If unspecified or `None`, it is the following:
           ```
@@ -207,7 +292,8 @@ def kernel_build(
           that this `kernel_build` returns. For example:
           ```
           kernel_build(name = "kernel", module_outs = ["foo.ko"], ...)
-          copy_to_dist_dir(name = "kernel_dist", data = [":kernel"])
+          pkg_files(name = "kernel_files", srcs = ["kernel"], ...)
+          pkg_install(name = "kernel_dist", srcs = [":kernel_files"])
           ```
           `foo.ko` will be included in the distribution.
 
@@ -265,7 +351,8 @@ def kernel_build(
           that this `kernel_build` returns. For example:
           ```
           kernel_build(name = "kernel", outs = ["vmlinux"], ...)
-          copy_to_dist_dir(name = "kernel_dist", data = [":kernel"])
+          pkg_files(name = "kernel_files", srcs = ["kernel"], ...)
+          pkg_install(name = "kernel_dist", srcs = [":kernel_files"])
           ```
           `vmlinux` will be included in the distribution.
 
@@ -307,19 +394,6 @@ def kernel_build(
 
           Labels are created for each item in `module_implicit_outs` as in `outs`.
 
-        rewrite_absolute_paths_in_config: If true, `.config` does not contain
-          absolute paths for files like `kmi_symbol_list`, `module_signing_key`,
-          `system_trusted_key`. A relative path is written instead and the file
-          is restored to that relative path under `$OUT_DIR`.
-
-          Requires patch "module: allow UNUSED_KSYMS_WHITELIST to be relative
-          against objtree.". See these links for backports:
-
-          * android14-5.15: http://r.android.com/3101435
-          * android14-6.1: http://r.android.com/3101434
-
-          This is true and not modifiable on main-kernel-build-2024
-          (android15-6.6) and above.
         kmi_symbol_list: A label referring to the main KMI symbol list file. See `additional_kmi_symbol_lists`.
 
           This is the Bazel equivalent of `ADDITIONAL_KMI_SYMBOL_LISTS`.
@@ -344,22 +418,15 @@ def kernel_build(
           and `abi_symbollist.report` should be generated at build time.
           For example:
           ```
-          kmi_symbol_list = "android/abi_gki_aarch64",
-          additional_kmi_symbol_lists = glob(["android/abi_gki_aarch64*"], exclude = ["android/abi_gki_aarch64"]),
+          kmi_symbol_list = "gki/aarch64/symbols/base",
+          additional_kmi_symbol_lists = glob(["gki/aarch64/symbols/*"], exclude = ["gki/aarch64/symbols/base"]),
           ```
 
-        protected_exports_list: A file containing list of protected exports.
+        protected_module_names_list: A file containing list of protected module names,
           For example:
           ```
-          protected_exports_list = "//common:android/abi_gki_protected_exports"
+          protected_module_names_list = "//common:gki/aarch64/protected_module_names"
           ```
-
-        protected_modules_list: A file containing list of protected modules,
-          For example:
-          ```
-          protected_modules_list = "//common:android/gki_protected_modules"
-          ```
-
         trim_nonlisted_kmi: If `True`, trim symbols not listed in
           `kmi_symbol_list` and `additional_kmi_symbol_lists`.
           This is the Bazel equivalent of `TRIM_NONLISTED_KMI`.
@@ -369,17 +436,18 @@ def kernel_build(
           is a `glob()`, it is possible to set `trim_nonlisted_kmi` to be a
           value based on that `glob()`. For example:
           ```
-          trim_nonlisted_kmi = len(glob(["android/abi_gki_aarch64*"])) > 0
+          trim_nonlisted_kmi = len(glob(["gki/aarch64/symbols/*"])) > 0
           ```
+
+          For mixed builds (`base_kernel` is set), the value of `trim_nonlisted_kmi` of the
+          `base_kernel` does not affect the value of `trim_nonlisted_kmi` of this `kernel_build()`.
+          This may change in the future.
+
         kmi_symbol_list_strict_mode: If `True`, add a build-time check between
           `[kmi_symbol_list] + additional_kmi_symbol_lists`
           and the KMI resulting from the build, to ensure
           they match 1-1.
         collect_unstripped_modules: If `True`, provide all unstripped in-tree.
-
-          Approximately equivalent to `UNSTRIPPED_MODULES=*` in `build.sh`.
-        enable_interceptor: If set to `True`, enable interceptor so it can be
-          used in [`kernel_compile_commands`](#kernel_compile_commands).
         kbuild_symtypes: The value of `KBUILD_SYMTYPES`.
 
           This can be set to one of the following:
@@ -398,8 +466,6 @@ def kernel_build(
 
           If the value is `"false"`; or the value is `"auto"` and
           `--kbuild_symtypes` is not specified, then `KBUILD_SYMTYPES=`.
-        toolchain_version: [Nonconfigurable](https://bazel.build/reference/be/common-definitions#configurable-attributes).
-          The toolchain version to depend on.
         strip_modules: If `None` or not specified, default is `False`.
           If set to `True`, debug information for distributed modules is stripped.
 
@@ -411,26 +477,190 @@ def kernel_build(
 
           This is to allow for dynamic setting of `CONFIG_SYSTEM_TRUSTED_KEY` from Bazel.
         dtstree: Device tree support.
-        modules_prepare_force_generate_headers: If `True` it forces generation of
-          additional headers as part of modules_prepare.
-        defconfig_fragments: A list of targets that are applied to the defconfig.
+        modules_prepare_force_generate_headers: For 6.12 and earlier: If `True` it forces generation
+            of additional headers as part of modules_prepare. This is replaced by
+            `generated_headers_for_module` on `base_kernel` for 6.13 and later.
+        generated_headers_for_module: **INTERNAL FOR ACK ONLY.** For 6.13 and later, this
+            is a list of additional generated headers below $OUT_DIR for building external modules.
+            This replaces `modules_prepare_force_generate_headers`. If a non-empty list, an
+            archive with the given list of generated headers is created.
+        defconfig: Label to the base defconfig.
 
-          As a convention, files should usually be named `<prop>_defconfig`
-          (e.g. `kasan_defconfig`) or `<prop>_<value>_defconfig` (e.g. `lto_none_defconfig`)
-          to provide human-readable hints during the build. The prefix should
-          describe what the defconfig does. However, this is not a requirement.
+            As a convention, files should usually be named `<device>_defconfig`
+            (e.g. `tuna_defconfig`) to provide human-readable hints during the build. The prefix
+            should be the name of the `kernel_build`. However, this is not a requirement.
+            These configs are also applied to external modules, including
+            `kernel_module`s and `ddk_module`s.
 
-          **NOTE**: `defconfig_fragments` are applied **after** `make defconfig`, similar
-          to `POST_DEFCONFIG_CMDS`. If you migrate from `PRE_DEFCONFIG_CMDS`
-          to `defconfig_fragments`, certain values may change; double check
-          by building the `<target_name>_config` target and examining the
-          generated `.config` file.
+            For mixed builds (`base_kernel` is set), this is usually set to the `defconfig`
+            of the `base_kernel`, e.g. `//common:arch/arm64/configs/gki_defconfig`.
+
+            If `check_defconfig` is not `disabled`,
+            Items must be present in the intermediate `.config` before `post_defconfig_fragments`
+            are applied. See `build/kernel/kleaf/docs/kernel_config.md` for details.
+
+            As a special case, if this is evaluated to `//build/kernel/kleaf:allmodconfig`, Kleaf
+            builds all modules except those exluded in `post_defconfig_fragments`. In this case,
+            `pre_defconfig_fragments` must not be set.
+
+            If this attribute is not set (value is `None`), falls back to `DEFCONFIG` from
+            build_config for backwards compatibility. If `DEFCONFIG` is also not set, falls back
+            to `defconfig` of `base_kernel`. If `base_kernel` also do not have `defconfig` set,
+            error.
+
+            See [`build/kernel/kleaf/docs/kernel_config.md`](../kernel_config.md) for details.
+        pre_defconfig_fragments: A list of fragments that are applied to the defconfig
+            **before** `make defconfig`.
+
+            When running `tools/bazel run <name>_config -- menuconfig`, changes are written
+            to the **last** fragment in this list. If the list is empty, changes are written
+            to `defconfig` instead. Prefer a short list so the intended destination for
+            interactive config changes stays clear.
+
+            As a convention, files should usually be named `<prop>_defconfig`
+            (e.g. `16k_defconfig`) or `<prop>_<value>_defconfig` (e.g. `page_size_16k_defconfig`)
+            to provide human-readable hints during the build. The prefix should
+            describe what the defconfig does. However, this is not a requirement.
+            These configs are also applied to external modules, including
+            `kernel_module`s and `ddk_module`s.
+
+            For mixed builds (`base_kernel` is set), the file usually contains additional
+            in-tree modules to build on top of `gki_defconfig`, e.g. `CONFIG_FOO=m`.
+
+            For mixed builds (`base_kernel` is set), the `pre_defconfig_fragments` of the
+            `base_kernel` is implicitly included when
+            --incompatible_inherit_pre_defconfig_fragments_from_base_kernel is set.
+
+            **NOTE**: `pre_defconfig_fragments` are applied **before** `make defconfig`, similar
+            to `PRE_DEFCONFIG_CMDS`. If you had `POST_DEFCONFIG_CMDS` applying fragments in your
+            build configs, consider using `post_defconfig_fragments` instead.
+
+            **NOTE**: **Order matters**, unlike `post_defconfig_fragments`. If there are conflicting
+            items, later items overrides earlier items.
+
+            If `check_defconfig` is not `disabled`,
+            Items must be present in the intermediate `.config` before `post_defconfig_fragments`
+            are applied. See `build/kernel/kleaf/docs/kernel_config.md` for details.
+        post_defconfig_fragments: A list of fragments that are applied to the defconfig
+            **after** `make defconfig`.
+
+            As a convention, files should usually be named `<prop>_defconfig`
+            (e.g. `kasan_defconfig`) or `<prop>_<value>_defconfig` (e.g. `lto_none_defconfig`)
+            to provide human-readable hints during the build. The prefix should
+            describe what the defconfig does. However, this is not a requirement.
+            These configs are also applied to external modules, including
+            `kernel_module`s and `ddk_module`s.
+
+            For mixed builds (`base_kernel` is set), the `post_defconfig_fragments` of the
+            `base_kernel` is implicitly included when
+            `--incompatible_inherit_post_defconfig_fragments_from_base_kernel` is set
+            (the default).
+
+            Files usually contain debug options. If you want to build in-tree modules, adding them
+            to `pre_defconfig_fragments` may be a better choice.
+
+            **NOTE**: `post_defconfig_fragments` are applied **after** `make defconfig`, similar
+            to `POST_DEFCONFIG_CMDS`. If you had `PRE_DEFCONFIG_CMDS` applying fragments in your
+            build configs, consider using `pre_defconfig_fragments` instead.
+
+            If `check_defconfig` is not `disabled`,
+            Items must be present in the final `.config`. See
+            `build/kernel/kleaf/docs/kernel_config.md` for details.
+        defconfig_fragments: **Deprecated**. Same as `post_defconfig_fragments`.
+        check_defconfig: Whether to check `.config` against `defconfig`, `pre_defconfig_fragments`
+            and `post_defconfig_fragments`.
+
+            Value is one of `disabled`, `match` or `minimized`.
+
+            For `defconfig` and `pre_defconfig_fragments`, if `check_defconfig` is unspecified, and
+            `--incompatible_inherit_pre_defconfig_fragments_from_base_kernel`:
+
+            -   If `base_kernel` is set, and `base_kernel` checks `defconfig` and
+                `pre_defconfig_fragments` using the `match` or `minimized` strategy,
+                this `kernel_build()` checks `defconfig` and `pre_defconfig_fragments` using the
+                `match` strategy.
+            -   If `base_kernel` is set, and `base_kernel` does not check against `defconfig` and
+                `pre_defconfig_fragments` (`disabled`),
+                this `kernel_build()` does not check against `defconfig` and
+                `pre_defconfig_fragments` (`disabled`).
+            -   If `base_kernel` is not set, this `kernel_build()` checks `defconfig` and
+                `pre_defconfig_fragments` using the `match` strategy.
+
+            For `defconfig` and `pre_defconfig_fragments`, if `check_defconfig` is unspecified,
+            and `--noincompatible_inherit_defconfig_fragments_from_base_kernel`,
+            this `kernel_build()` checks `defconfig` and `pre_defconfig_fragments` using the
+            `match` strategy.
+
+            For `post_defconfig_fragments`, if `check_defconfig` is unspecified, this
+            `kernel_build()` checks `post_defconfig_fragments` using the `match` strategy.
+
+            `disabled` startegy: no check is performed.
+
+            `match` strategy:
+            -   For each requirement item in `defconfig` + `pre_defconfig_fragments`, before
+                `post_defconfig_fragments` is applied, `.config` is checked against the item.
+            -   For each requirement item in `post_defconfig_fragments`, after
+                `post_defconfig_fragments` is applied, `.config` is checked against the item.
+
+            `minimized` strategy:
+            -   checks `.config` against the result of
+                `make savedefconfig` right after `make defconfig`, but before
+                `post_defconfig_fragments` are applied.
+            -   For each requirement item in `post_defconfig_fragments`, after
+                `post_defconfig_fragments` is applied, `.config` is checked against the item.
+
+            `check_defconfig` can be set to `minimized` **only if** `defconfig` is set and
+            `pre_defconfig_fragments` is not set (including those inherited from `base_kernel`).
+
         page_size: Default is `"default"`. Page size of the kernel build.
 
           Value may be one of `"default"`, `"4k"`, `"16k"` or `"64k"`. If
           `"default"`, the defconfig is left as-is.
 
           16k / 64k page size is only supported on `arch = "arm64"`.
+
+          For mixed builds (`base_kernel` is set), the value of `page_size` of the
+          `base_kernel` is used if
+          `--incompatible_inherit_post_defconfig_fragments_from_base_kernel` is set
+          (the default).
+
+        pack_module_env: If `True`, create `{name}_module_env.tar.gz`
+          and other archives as part of the default output of this target.
+
+          These archives contains necessary files to build external modules.
+        sanitizers: **non-configurable**. A list of sanitizer configurations.
+          By default, no sanitizers are explicity configured; values in defconfig are
+          respected. Possible values are:
+            - `["kasan_any_mode"]`
+            - `["kasan_sw_tags"]`
+            - `["kasan_generic"]`
+            - `["kcsan"]`
+
+          For mixed builds (`base_kernel` is set), the value of `sanitizers` of the
+          `base_kernel` is used if
+          `--incompatible_inherit_post_defconfig_fragments_from_base_kernel` is set
+          (the default).
+
+        ddk_module_defconfig_fragments: A list of additional defconfigs, to be used
+          in `ddk_module`s building against this kernel.
+          Unlike `post_defconfig_fragments`, `ddk_module_defconfig_fragments` is not applied
+          to this `kernel_build` target, nor dependent legacy `kernel_module`s.
+        ddk_module_headers: A list of `ddk_headers`, to be used in `ddk_module`s
+          building against this kernel.
+
+          Inherits `ddk_module_headers` from `base_kernel`, with a lower priority
+          than `ddk_module_headers` of this kernel_build.
+
+          These headers are not applied to this `kernel_build` target.
+        kcflags: Extra `KCFLAGS`. Empty by default.
+
+            To add common KCFLAGS, you must explicitly set
+            it to `COMMON_KCFLAGS` (see `//build/kernel/kleaf:constants.bzl`).
+        clang_autofdo_profile: Path to an AutoFDO profile,
+          For example:
+          ```
+            clang_autofdo_profile = "//toolchain/pgo-profiles/kernel:aarch64/android16-6.12/kernel.afdo"
+          ```
         **kwargs: Additional attributes to the internal rule, e.g.
           [`visibility`](https://docs.bazel.build/versions/main/visibility.html).
           See complete list
@@ -443,8 +673,11 @@ def kernel_build(
     headers_target_name = name + "_headers"
     src_kmi_symbol_list_target_name = name + "_src_kmi_symbol_list"
     kmi_symbol_list_target_name = name + "_kmi_symbol_list"
-    abi_symbollist_target_name = name + "_kmi_symbol_list_abi_symbollist"
     raw_kmi_symbol_list_target_name = name + "_raw_kmi_symbol_list"
+
+    # Currently only support one sanitizer
+    if sanitizers and len(sanitizers) > 1:
+        fail("only one sanitizer may be passed to kernel_build.sanitizers")
 
     if srcs == None:
         srcs = native.glob(
@@ -463,71 +696,89 @@ def kernel_build(
     if arch == None:
         arch = "arm64"
 
-    trim_nonlisted_kmi = trim_nonlisted_kmi_utils.selected_attr(trim_nonlisted_kmi)
-
     internal_kwargs = dict(kwargs)
     internal_kwargs.pop("visibility", None)
 
     kwargs_with_manual = dict(kwargs)
     kwargs_with_manual["tags"] = ["manual"]
 
-    lto = select({
-        Label("//build/kernel/kleaf:lto_is_none"): "none",
-        Label("//build/kernel/kleaf:lto_is_thin"): "thin",
-        Label("//build/kernel/kleaf:lto_is_full"): "full",
-        Label("//build/kernel/kleaf:lto_is_fast"): "fast",
-        # TODO(b/229662633): Allow kernel_build() macro to set this value.
-        "//conditions:default": "default",
-    })
+    if defconfig_fragments:
+        if post_defconfig_fragments:
+            fail("""{}: defconfig_fragments and post_defconfig_fragments cannot be set simultaneously.
+    Please merge defconfig_fragments into post_defconfig_fragments and delete defconfig_fragments.""".format(
+                native.package_relative_label(name),
+            ))
 
-    defconfig_fragments = _get_defconfig_fragments(
+        # buildifier: disable=print
+        print("""
+WARNING: {}: defconfig_fragments is deprecated; use post_defconfig_fragments instead.
+    If you want to apply defconfig fragments before `make defconfig`, use pre_defconfig_fragments instead.""".format(
+            native.package_relative_label(name),
+        ))
+        post_defconfig_fragments = defconfig_fragments
+
+    post_defconfig_fragments_inherited = _get_post_defconfig_fragments_inherited(
         kernel_build_name = name,
-        kernel_build_defconfig_fragments = defconfig_fragments,
+        kernel_build_post_defconfig_fragments = post_defconfig_fragments,
         kernel_build_arch = arch,
         kernel_build_page_size = page_size,
+        kernel_build_sanitizers = sanitizers,
         **internal_kwargs
     )
+    trim_post_defconfig_fragment = _get_trim_post_defconfig_fragment_target(
+        kernel_build_name = name,
+        kernel_build_trim_nonlisted_kmi = trim_nonlisted_kmi,
+        **internal_kwargs
+    )
+    post_defconfig_fragments_non_inherited = [trim_post_defconfig_fragment]
 
-    toolchain_constraints = []
-    if toolchain_version != None:
-        toolchain_constraint = "//prebuilts/clang/host/linux-x86/kleaf:{}".format(toolchain_version)
-        toolchain_constraints.append(Label(toolchain_constraint))
-    else:
-        # use default toolchain, e.g.
-        # //prebuilts/clang/host/linux-x86/kleaf:android_arm64_clang_toolchain
-        pass
+    # Prevent accidental usage
+    post_defconfig_fragments = struct(message = "DO NOT USE ME! Use post_defconfig_fragments_inherited and post_defconfig_fragments_non_inherited instead.")
+    trim_nonlisted_kmi = struct(message = "DO NOT USE ME! Use trim_post_defconfig_fragment instead.")
 
     native.platform(
         name = name + "_platform_target",
         constraint_values = [
-            "@platforms//os:android",
-            "@platforms//cpu:{}".format(arch),
-        ] + toolchain_constraints,
+            Label("@platforms//os:android"),
+            Label("@platforms//cpu:{}".format(arch)),
+        ],
         **internal_kwargs
     )
 
     native.platform(
         name = name + "_platform_exec",
+        # This local workspace executes all Kbuild host helpers on Bionic.
+        parents = [Label("//build/kernel/kleaf/impl/platforms:host_termux")],
+        **internal_kwargs
+    )
+
+    native.platform(
+        name = name + "_platform_exec_musl",
+        parents = [name + "_platform_exec"],
         constraint_values = [
-            "@platforms//os:linux",
-            "@platforms//cpu:x86_64",
-        ] + toolchain_constraints,
+            Label("//build/kernel/kleaf/impl:musl"),
+        ],
         **internal_kwargs
     )
 
     kernel_env(
         name = env_target_name,
         build_config = build_config,
+        makefile = makefile,
         kconfig_ext = kconfig_ext,
         dtstree = dtstree,
         srcs = srcs,
         kbuild_symtypes = kbuild_symtypes,
-        trim_nonlisted_kmi = trim_nonlisted_kmi,
-        lto = lto,
         make_goals = make_goals,
         target_platform = name + "_platform_target",
-        exec_platform = name + "_platform_exec",
-        defconfig_fragments = defconfig_fragments,
+        exec_platform = select({
+            Label("//build/kernel/kleaf:musl_kbuild_is_true"): name + "_platform_exec_musl",
+            "//conditions:default": name + "_platform_exec",
+        }),
+        pre_defconfig_fragments = pre_defconfig_fragments,
+        post_defconfig_fragments = post_defconfig_fragments_inherited + post_defconfig_fragments_non_inherited,
+        kcflags = kcflags,
+        clang_autofdo_profile = clang_autofdo_profile,
         **internal_kwargs
     )
 
@@ -550,17 +801,10 @@ def kernel_build(
         **internal_kwargs
     )
 
-    native.filegroup(
-        name = abi_symbollist_target_name,
-        srcs = [kmi_symbol_list_target_name],
-        output_group = "abi_symbollist",
-        **internal_kwargs
-    )
-
     raw_kmi_symbol_list(
         name = raw_kmi_symbol_list_target_name,
         env = env_target_name,
-        src = abi_symbollist_target_name,
+        src = kmi_symbol_list_target_name,
         **internal_kwargs
     )
 
@@ -568,13 +812,17 @@ def kernel_build(
         name = config_target_name,
         env = env_target_name,
         srcs = srcs,
-        trim_nonlisted_kmi = trim_nonlisted_kmi,
+        base_kernel = base_kernel,
+        trim_nonlisted_kmi = trim_post_defconfig_fragment,
         raw_kmi_symbol_list = raw_kmi_symbol_list_target_name,
         module_signing_key = module_signing_key,
         system_trusted_key = system_trusted_key,
-        rewrite_absolute_paths_in_config = rewrite_absolute_paths_in_config,
-        lto = lto,
-        defconfig_fragments = defconfig_fragments,
+        defconfig = defconfig,
+        pre_defconfig_fragments = pre_defconfig_fragments,
+        post_defconfig_fragments_inherited = post_defconfig_fragments_inherited,
+        post_defconfig_fragments_non_inherited = post_defconfig_fragments_non_inherited,
+        check_defconfig = check_defconfig,
+        protected_module_names_list = protected_module_names_list,
         **internal_kwargs
     )
 
@@ -582,8 +830,7 @@ def kernel_build(
         name = modules_prepare_target_name,
         config = config_target_name,
         srcs = srcs,
-        outdir_tar_gz = modules_prepare_target_name + "/modules_prepare_outdir.tar.gz",
-        trim_nonlisted_kmi = trim_nonlisted_kmi,
+        outdir_tar_gz = modules_prepare_target_name + "/" + _MODULES_PREPARE_ARCHIVE,
         force_generate_headers = modules_prepare_force_generate_headers,
         **internal_kwargs
     )
@@ -592,6 +839,7 @@ def kernel_build(
         name = name,
         config = config_target_name,
         keep_module_symvers = keep_module_symvers,
+        keep_dot_config = keep_dot_config,
         srcs = srcs + all_kmi_symbol_lists,
         outs = kernel_utils.transform_kernel_build_outs(name, "outs", outs),
         module_outs = kernel_utils.transform_kernel_build_outs(name, "module_outs", module_outs),
@@ -605,13 +853,16 @@ def kernel_build(
         raw_kmi_symbol_list = raw_kmi_symbol_list_target_name,
         kernel_uapi_headers = uapi_headers_target_name,
         collect_unstripped_modules = collect_unstripped_modules,
-        combined_abi_symbollist = abi_symbollist_target_name,
-        enable_interceptor = enable_interceptor,
+        combined_abi_symbollist = kmi_symbol_list_target_name,
         strip_modules = strip_modules,
-        src_protected_exports_list = protected_exports_list,
-        src_protected_modules_list = protected_modules_list,
         src_kmi_symbol_list = kmi_symbol_list,
-        trim_nonlisted_kmi = trim_nonlisted_kmi,
+        trim_nonlisted_kmi = trim_post_defconfig_fragment,
+        pack_module_env = pack_module_env,
+        sanitizers = sanitizers,
+        ddk_module_defconfig_fragments = ddk_module_defconfig_fragments,
+        ddk_module_headers = ddk_module_headers,
+        arch = arch,
+        generated_headers_for_module = generated_headers_for_module,
         **kwargs
     )
 
@@ -701,16 +952,50 @@ def kernel_build(
         **kwargs
     )
 
-def _get_defconfig_fragments(
+# buildifier: disable=print
+def _skip_build_checks(ctx, what):
+    # Skip for these flags as they are usually debug targets.
+    for flag in (
+        "kasan",
+        "kasan_sw_tags",
+        "kasan_generic",
+        "kcov",
+        "kcsan",
+        "kgdb",
+        "debug",
+        "gcov",
+    ):
+        if getattr(ctx.attr, "_" + flag)[BuildSettingInfo].value:
+            print("\nWARNING: {this_label}: {what} was \
+IGNORED because --{flag} is set!".format(this_label = ctx.label, what = what, flag = flag))
+            return True
+
+    if ctx.attr.sanitizers[0] != "default":
+        print("\nWARNING: {this_label}: {what} was \
+IGNORED because kernel_build.sanitizers is set!".format(this_label = ctx.label, what = what))
+        return True
+
+    return False
+
+def _get_post_defconfig_fragments_inherited(
         kernel_build_name,
-        kernel_build_defconfig_fragments,
+        kernel_build_post_defconfig_fragments,
         kernel_build_arch,
         kernel_build_page_size,
+        kernel_build_sanitizers,
         **internal_kwargs):
     # Use a separate list to avoid .append on the provided object directly.
-    # kernel_build_defconfig_fragments could be a list or a select() expression.
+    # kernel_build_post_defconfig_fragments could be a list or a select() expression.
     additional_fragments = [
         Label("//build/kernel/kleaf:defconfig_fragment"),
+        Label("//build/kernel/kleaf/impl/defconfig:debug"),
+        Label("//build/kernel/kleaf/impl/defconfig:gcov_mode"),
+        Label("//build/kernel/kleaf/impl/defconfig:lto"),
+        Label("//build/kernel/kleaf/impl/defconfig:kcov"),
+        Label("//build/kernel/kleaf/impl/defconfig:rust"),
+        Label("//build/kernel/kleaf/impl/defconfig:rust_ashmem"),
+        Label("//build/kernel/kleaf/impl/defconfig:zstd_dwarf_compression"),
+        Label("//build/kernel/kleaf/impl/defconfig:{}_livepatch".format(kernel_build_arch)),
     ]
 
     btf_debug_info_target = kernel_build_name + "_defconfig_fragment_btf_debug_info"
@@ -757,91 +1042,178 @@ def _get_defconfig_fragments(
     )
     additional_fragments.append(page_size_target)
 
-    if kernel_build_defconfig_fragments == None:
-        kernel_build_defconfig_fragments = []
+    kernel_build_sanitizer = "default"
+    if kernel_build_sanitizers:
+        kernel_build_sanitizer = kernel_build_sanitizers[0]
 
-    # Do not call kernel_build_defconfig_fragments += ... to avoid
-    # modifying the incoming object from kernel_build.defconfig_fragments.
-    defconfig_fragments = kernel_build_defconfig_fragments + additional_fragments
-    return defconfig_fragments
+    sanitizer_target = kernel_build_name + "_defconfig_fragment_sanitizer"
+    file_selector(
+        name = sanitizer_target,
+        first_selector = select({
+            Label("//build/kernel/kleaf/impl:kasan_any_mode_is_set_to_true"): "kasan_any_mode",
+            Label("//build/kernel/kleaf/impl:kasan_sw_tags_is_set_to_true"): "kasan_sw_tags",
+            Label("//build/kernel/kleaf/impl:kasan_generic_is_set_to_true"): "kasan_generic",
+            Label("//build/kernel/kleaf/impl:kcsan_is_set_to_true"): "kcsan",
+            "//conditions:default": None,
+        }),
+        second_selector = kernel_build_sanitizer,
+        third_selector = "default",
+        files = {
+            Label("//build/kernel/kleaf/impl/defconfig:kasan_any_mode"): "kasan_any_mode",
+            Label("//build/kernel/kleaf/impl/defconfig:{}_kasan_sw_tags".format(kernel_build_arch)): "kasan_sw_tags",
+            Label("//build/kernel/kleaf/impl/defconfig:kasan_generic"): "kasan_generic",
+            Label("//build/kernel/kleaf/impl/defconfig:kcsan"): "kcsan",
+            Label("//build/kernel/kleaf/impl:empty_filegroup"): "default",
+        },
+        **internal_kwargs
+    )
+    additional_fragments.append(sanitizer_target)
+
+    if kernel_build_post_defconfig_fragments == None:
+        kernel_build_post_defconfig_fragments = []
+
+    # Do not call kernel_build_post_defconfig_fragments += ... to avoid
+    # modifying the incoming object from kernel_build.post_defconfig_fragments.
+    return kernel_build_post_defconfig_fragments + additional_fragments
+
+def _get_trim_post_defconfig_fragment_target(
+        kernel_build_name,
+        kernel_build_trim_nonlisted_kmi,
+        **internal_kwargs):
+    trim_target = kernel_build_name + "_defconfig_fragment_trim"
+
+    file_selector_bool(
+        name = trim_target,
+        first_selector = select({
+            Label("//build/kernel/kleaf/impl:force_disable_trim_is_true"): False,
+            Label("//build/kernel/kleaf:debug_is_true"): False,
+            Label("//build/kernel/kleaf:gcov_mode_is_enabled"): False,
+            Label("//build/kernel/kleaf:kcov_is_true"): False,
+            Label("//build/kernel/kleaf:kasan_is_true"): False,
+            Label("//build/kernel/kleaf:kcsan_is_true"): False,
+            Label("//build/kernel/kleaf:kgdb_is_true"): False,
+            Label("//build/kernel/kleaf:gdb_is_true"): False,
+            Label("//build/kernel/kleaf:livepatch_is_true"): False,
+            "//conditions:default": None,
+        }),
+        second_selector = kernel_build_trim_nonlisted_kmi,
+        # When the value is not specified in the kernel_build rule, do nothing (the "" case)
+        third_selector = None,
+        files = {
+            Label("//build/kernel/kleaf/impl/defconfig:notrim_defconfig"): "False",
+            Label("//build/kernel/kleaf/impl/defconfig:trim_defconfig"): "True",
+            Label("//build/kernel/kleaf/impl:empty_filegroup"): "",
+        },
+        **internal_kwargs
+    )
+    return trim_target
 
 def _uniq(lst):
     """Deduplicates items in lst."""
     return sets.to_list(sets.make(lst))
 
-def _path_or_empty(file):
-    """Returns path of the file if it is not `None`, otherwise empty string."""
-    if not file:
-        return ""
-    return file.path
-
 def _progress_message_suffix(ctx):
     """Returns suffix for all progress messages for kernel_build."""
-    return "{}{}".format(
+    return "{} %{{label}}".format(
         ctx.attr.config[KernelEnvAttrInfo].progress_message_note,
-        ctx.label,
     )
 
 def _create_kbuild_mixed_tree(ctx):
     """Adds actions that creates the `KBUILD_MIXED_TREE`."""
-    hermetic_tools = hermetic_toolchain.get(ctx)
-    base_kernel_files = depset()
-    outputs = []
-    kbuild_mixed_tree = None
-    cmd = ""
-    arg = ""
-    if base_kernel_utils.get_base_kernel(ctx):
-        # Create a directory for KBUILD_MIXED_TREE. Flatten the directory structure of the files
-        # that base_kernel_utils.get_base_kernel(ctx) provides. declare_directory is sufficient because the directory should
-        # only change when the dependent base_kernel_utils.get_base_kernel(ctx) changes.
-        kbuild_mixed_tree = ctx.actions.declare_directory("{}_kbuild_mixed_tree".format(ctx.label.name))
-        outputs = [kbuild_mixed_tree]
-        base_kernel_files = base_kernel_utils.get_base_kernel(ctx)[KernelBuildMixedTreeInfo].files
-        kbuild_mixed_tree_command = hermetic_tools.setup + """
-          # Restore GKI artifacts for mixed build
-            export KBUILD_MIXED_TREE=$(realpath {kbuild_mixed_tree})
-            rm -rf ${{KBUILD_MIXED_TREE}}
-            mkdir -p ${{KBUILD_MIXED_TREE}}
-            for base_kernel_file in {base_kernel_files}; do
-              cp -a -t ${{KBUILD_MIXED_TREE}} $(readlink -m ${{base_kernel_file}})
-            done
-        """.format(
-            base_kernel_files = " ".join([file.path for file in base_kernel_files.to_list()]),
-            kbuild_mixed_tree = kbuild_mixed_tree.path,
-        )
-        debug.print_scripts(ctx, kbuild_mixed_tree_command, what = "kbuild_mixed_tree")
-        ctx.actions.run_shell(
-            mnemonic = "KernelBuildKbuildMixedTree",
-            inputs = depset(transitive = [base_kernel_files]),
-            outputs = [kbuild_mixed_tree],
-            tools = hermetic_tools.deps,
-            progress_message = "Creating KBUILD_MIXED_TREE {}".format(_progress_message_suffix(ctx)),
-            command = kbuild_mixed_tree_command,
+
+    if not base_kernel_utils.get_base_kernel(ctx):
+        return struct(
+            inputs = depset(),
+            cmd = "",
+            base_kernel_files = depset(),
+            arg = "",
         )
 
-        cmd = """
-            export KBUILD_MIXED_TREE=$(realpath {kbuild_mixed_tree})
+    if VARS.get("KLEAF_INTERNAL_KBUILD_MIXED_TREE_IS_OBJTREE") != "1":
+        return _create_kbuild_mixed_tree_legacy(ctx)
+
+    # Return a command line that copies KBUILD_MIXED_TREE files to $OUT_DIR
+    # (which is $objtree when building in-tree modules)
+    base_kernel_files = base_kernel_utils.get_base_kernel(ctx)[KernelBuildMixedTreeInfo].files
+    cmd = """
+        # Restore GKI artifacts for mixed build
+        export KBUILD_MIXED_TREE=${OUT_DIR}
+        mkdir -p ${KBUILD_MIXED_TREE}
+    """
+
+    # This to_list() is acceptable because GKI's outs/module_outs is a small list
+    for base_kernel_file in base_kernel_files.to_list():
+        # Flatten the directory structure of the files that base_kernel_utils.get_base_kernel(ctx)
+        # provides because KBUILD_MIXED_TREE accepts a flattened directory.
+        cmd += """
+            cp -a -t ${{KBUILD_MIXED_TREE}} $(readlink -m {base_kernel_file})
         """.format(
-            kbuild_mixed_tree = kbuild_mixed_tree.path,
+            base_kernel_file = base_kernel_file.path,
         )
 
-        arg = "--srcdir ${KBUILD_MIXED_TREE}"
+    arg = "--srcdir ${KBUILD_MIXED_TREE}"
     return struct(
-        outputs = outputs,
+        inputs = base_kernel_files,
         cmd = cmd,
         base_kernel_files = base_kernel_files,
         arg = arg,
     )
 
-def _get_base_kernel_all_module_names_file(ctx):
-    """Returns the file containing all module names from the base kernel or None if there's no base_kernel."""
-    base_kernel_for_module_outs = base_kernel_utils.get_base_kernel_for_module_outs(ctx)
-    if base_kernel_for_module_outs:
-        base_kernel_all_module_names_file = base_kernel_for_module_outs[KernelBuildInTreeModulesInfo].module_outs_file
-        if not base_kernel_all_module_names_file:
-            fail("{}: base_kernel {} does not provide module_outs_file.".format(ctx.label, base_kernel_utils.get_base_kernel(ctx).label))
-        return base_kernel_all_module_names_file
-    return None
+def _create_kbuild_mixed_tree_legacy(ctx):
+    """Legacy way of handling KBUILD_MIXED_TREE before 6.13"""
+    hermetic_tools = hermetic_toolchain.get(ctx)
+
+    # Create a directory for KBUILD_MIXED_TREE.
+    # Flatten the directory structure of the files that base_kernel_utils.get_base_kernel(ctx)
+    # provides because KBUILD_MIXED_TREE accepts a flattened directory.
+    # declare_directory is sufficient because the directory should
+    # only change when the dependent base_kernel_utils.get_base_kernel(ctx) changes.
+    kbuild_mixed_tree = ctx.actions.declare_directory("{}_kbuild_mixed_tree".format(ctx.label.name))
+    returned_inputs = depset([kbuild_mixed_tree])
+    base_kernel_files = base_kernel_utils.get_base_kernel(ctx)[KernelBuildMixedTreeInfo].files
+    kbuild_mixed_tree_command = hermetic_tools.setup + """
+        # Restore GKI artifacts for mixed build
+        export KBUILD_MIXED_TREE=$(realpath {kbuild_mixed_tree})
+        rm -rf ${{KBUILD_MIXED_TREE}}
+        mkdir -p ${{KBUILD_MIXED_TREE}}
+        for base_kernel_file in {base_kernel_files}; do
+            cp -a -t ${{KBUILD_MIXED_TREE}} $(readlink -m ${{base_kernel_file}})
+        done
+    """.format(
+        # This to_list() is acceptable because GKI's outs/module_outs is a small list
+        base_kernel_files = " ".join([file.path for file in base_kernel_files.to_list()]),
+        kbuild_mixed_tree = kbuild_mixed_tree.path,
+    )
+    debug.print_scripts(ctx, kbuild_mixed_tree_command, what = "kbuild_mixed_tree")
+    ctx.actions.run_shell(
+        mnemonic = "KernelBuildKbuildMixedTree",
+        inputs = depset(transitive = [base_kernel_files]),
+        outputs = [kbuild_mixed_tree],
+        tools = hermetic_tools.deps,
+        progress_message = "Creating KBUILD_MIXED_TREE{}".format(_progress_message_suffix(ctx)),
+        command = kbuild_mixed_tree_command,
+    )
+
+    cmd = """
+        export KBUILD_MIXED_TREE=$(realpath {kbuild_mixed_tree})
+    """.format(
+        kbuild_mixed_tree = kbuild_mixed_tree.path,
+    )
+
+    arg = "--srcdir ${KBUILD_MIXED_TREE}"
+    return struct(
+        inputs = returned_inputs,
+        cmd = cmd,
+        base_kernel_files = base_kernel_files,
+        arg = arg,
+    )
+
+def _get_base_kernel_all_module_names(ctx):
+    """Returns the file containing all module names from the base kernel or `[]` if there's no base_kernel."""
+    base_kernel_for_module_names = base_kernel_utils.get_base_kernel_for_module_names(ctx)
+    if base_kernel_for_module_names:
+        return base_kernel_for_module_names[KernelBuildInTreeModulesInfo].all_module_names
+    return []
 
 def _get_out_attr_vals(ctx):
     """Common implementation for getting all ctx.attr.*out.
@@ -909,36 +1281,7 @@ def _write_module_names_to_file(ctx, filename, names):
 # but because the `OUT_DIR` needs to be kept between the steps, they are stuffed into the main
 # action.
 
-def _get_interceptor_step(ctx):
-    """Returns a step for interceptor.
-
-    This is a special step that doesn't have a `cmd`, but provides a `command_prefix` instead.
-
-    Returns:
-      A struct with these fields:
-
-      * inputs
-      * tools
-      * outputs
-      * command_prefix
-      * output_file
-    """
-    interceptor_output = None
-    interceptor_command_prefix = ""
-    if ctx.attr.enable_interceptor:
-        interceptor_output = ctx.actions.declare_file("{name}/interceptor_output.bin".format(name = ctx.label.name))
-        interceptor_command_prefix = "interceptor -r -l {interceptor_output} --".format(
-            interceptor_output = interceptor_output.path,
-        )
-    return struct(
-        inputs = [],
-        tools = [],
-        outputs = [interceptor_output] if interceptor_output else [],
-        command_prefix = interceptor_command_prefix,
-        output_file = interceptor_output,
-    )
-
-def _get_grab_intree_modules_step(ctx, has_any_modules, modules_staging_dir, ruledir, all_module_names_file):
+def _get_grab_intree_modules_step(ctx, has_any_modules, modules_staging_dir, ruledir, all_module_names):
     """Returns a step for grabbing the in-tree modules from `OUT_DIR`.
 
     Returns:
@@ -954,12 +1297,12 @@ def _get_grab_intree_modules_step(ctx, has_any_modules, modules_staging_dir, rul
     if has_any_modules:
         tools.append(ctx.executable._search_and_cp_output)
         grab_intree_modules_cmd = """
-            {search_and_cp_output} --srcdir {modules_staging_dir}/lib/modules/*/kernel --dstdir {ruledir} $(cat {all_module_names_file})
+            {search_and_cp_output} --srcdir {modules_staging_dir}/lib/modules/*/kernel --dstdir {ruledir} {all_module_names}
         """.format(
             search_and_cp_output = ctx.executable._search_and_cp_output.path,
             modules_staging_dir = modules_staging_dir,
             ruledir = ruledir,
-            all_module_names_file = all_module_names_file.path,
+            all_module_names = " ".join(all_module_names),
         )
     return struct(
         inputs = [],
@@ -1013,8 +1356,8 @@ def _get_grab_unstripped_modules_step(ctx, has_any_modules, all_module_basenames
 
 def _get_check_remaining_modules_step(
         ctx,
-        all_module_names_file,
-        base_kernel_all_module_names_file,
+        all_module_names,
+        base_kernel_all_module_names,
         modules_staging_dir):
     """Returns a step for checking remaining '*.ko' files in `OUT_DIR`.
 
@@ -1045,7 +1388,7 @@ def _get_check_remaining_modules_step(
 
     cmd = """
            remaining_ko_files=$({check_declared_output_list} \\
-                --declared $(cat {all_module_names_file} {base_kernel_all_module_names_file_path}) \\
+                --declared {all_module_names} {base_kernel_all_module_names} \\
                 --actual $(cd {modules_staging_dir}/lib/modules/*/kernel && find . -type f -name '*.ko' | sed 's:^[.]/::'))
            if [[ ${{remaining_ko_files}} ]]; then
              echo "{message_type}: The following kernel modules are built but not copied. Add these lines to the module_outs attribute of {label}:" >&2
@@ -1060,20 +1403,17 @@ def _get_check_remaining_modules_step(
     """.format(
         message_type = message_type,
         check_declared_output_list = ctx.executable._check_declared_output_list.path,
-        all_module_names_file = all_module_names_file.path,
-        base_kernel_all_module_names_file_path = _path_or_empty(base_kernel_all_module_names_file),
+        all_module_names = " ".join(all_module_names),
+        base_kernel_all_module_names = " ".join(base_kernel_all_module_names),
         modules_staging_dir = modules_staging_dir,
         label = ctx.label,
         epilog = epilog,
     )
-    inputs = [all_module_names_file]
-    if base_kernel_all_module_names_file:
-        inputs.append(base_kernel_all_module_names_file)
     tools = [ctx.executable._check_declared_output_list]
 
     return struct(
         cmd = cmd,
-        inputs = inputs,
+        inputs = [],
         tools = tools,
         outputs = [],
     )
@@ -1178,10 +1518,9 @@ def _get_copy_module_symvers_step(ctx):
     outputs = []
 
     if ctx.attr.keep_module_symvers:
-        module_symvers_copy = ctx.actions.declare_file("{}/{}{}".format(
+        module_symvers_copy = ctx.actions.declare_file("{}/{}_Module.symvers".format(
             ctx.label.name,
             ctx.label.name,
-            MODULE_SYMVERS_FILE_SUFFIX,
         ))
         outputs.append(module_symvers_copy)
         copy_module_symvers_cmd = """
@@ -1194,6 +1533,140 @@ def _get_copy_module_symvers_step(ctx):
         tools = [],
         cmd = copy_module_symvers_cmd,
         outputs = outputs,
+    )
+
+def _get_dot_config_impl(subrule_ctx, config_out_dir, hermetic_tools):
+    """Gets .config from kernel_config's out_dir.
+
+    Args:
+        subrule_ctx: subrule_ctx
+        config_out_dir: out_dir from kernel_config()
+        hermetic_tools: the hermetic toolchain
+    """
+
+    # Automatic Exec Groups needs to be enabled in kernel_build() so the subrule can use toolchain
+    # resolution. For now, just let kernel_build gives us the hermetic tools.
+    output = subrule_ctx.actions.declare_file("{name}/{name}_dot_config".format(name = subrule_ctx.label.name))
+    command = hermetic_tools.setup + """
+        cp {config_out_dir}/.config {output}
+    """.format(
+        config_out_dir = config_out_dir.path,
+        output = output.path,
+    )
+    subrule_ctx.actions.run_shell(
+        inputs = [config_out_dir],
+        outputs = [output],
+        tools = hermetic_tools.deps,
+        command = command,
+        mnemonic = "KernelBuildDotConfig",
+        progress_message = "Copying .config %{label}",
+    )
+    return output
+
+_get_dot_config = subrule(
+    implementation = _get_dot_config_impl,
+)
+
+def _pack_generated_headers_for_module_step_impl(subrule_ctx, base_kernel, generated_headers_for_module):
+    """Returns a step that packages generated headers for external modules.
+
+    Args:
+        subrule_ctx: subrule_ctx
+        base_kernel: from base_kernel_utils.get_base_kernel()
+        generated_headers_for_module: list of header paths to be packaged below $OUT_DIR.
+    Returns:
+        A struct with the following extra fields:
+
+        * archive: the archive to be provided to downstream targets.
+    """
+    if base_kernel:
+        archive = base_kernel[KernelBuildGeneratedHeadersForModuleInfo].archive
+        return struct(inputs = [], tools = [], cmd = "", outputs = [], archive = archive)
+
+    if not generated_headers_for_module:
+        return struct(inputs = [], tools = [], cmd = "", outputs = [], archive = None)
+
+    out = subrule_ctx.actions.declare_file(
+        "{name}/{name}_generated_headers_for_module.tar.gz".format(name = subrule_ctx.label.name),
+    )
+    cmd = """
+        tar czf {out} -C ${{OUT_DIR}} {generated_headers_for_module}
+    """.format(
+        out = out.path,
+        generated_headers_for_module = " ".join(generated_headers_for_module),
+    )
+
+    return struct(
+        inputs = [],
+        tools = [],
+        cmd = cmd,
+        outputs = [out],
+        archive = out,
+    )
+
+_pack_generated_headers_for_module_step = subrule(
+    implementation = _pack_generated_headers_for_module_step_impl,
+)
+
+def _gen_symvers_step(ctx, all_output_names_minus_modules, kbuild_mixed_tree_ret):
+    """Creates a step that generates various .symvers files.
+
+    Args:
+        ctx: context from the rule
+        all_output_names_minus_modules: all non-module output names in *outs
+        kbuild_mixed_tree_ret: from _create_kbuild_mixed_tree
+    """
+    inputs = []
+    cmd = """
+            if ! grep -q "\\bmodules\\b" <<< "{make_goals}"; then
+                # Workaround as this file is required, hence just produce a placeholder.
+                touch ${{OUT_DIR}}/Module.symvers
+            fi
+    """.format(
+        make_goals = " ".join(ctx.attr.config[KernelEnvMakeGoalsInfo].make_goals),
+    )
+
+    # After 6.13, Kbuild no longer generates vmlinux.symvers. Manually generates this by
+    # filtering vmlinux lines from Module.symvers if the caller is requesting vmlinux.symvers in
+    # outs.
+    if "vmlinux.symvers" in all_output_names_minus_modules:
+        cmd += """
+            if [[ ! -f ${OUT_DIR}/vmlinux.symvers ]]; then
+                if [[ ! -f ${OUT_DIR}/Module.symvers ]]; then
+                    echo "ERROR: Can't generate vmlinux.symvers because Kbuild did not generate Module.symvers." >&2
+                    exit 1
+                fi
+                grep "\\<vmlinux\\s\\+EXPORT" ${OUT_DIR}/Module.symvers > ${OUT_DIR}/vmlinux.symvers
+            fi
+        """
+
+    # After 6.13, for mixed builds, Kbuild only generates modules-only.symvers. Manually
+    # concatenate it with vmlinux.symvers to form Module.symvers.
+    if "Module.symvers" in all_output_names_minus_modules and kbuild_mixed_tree_ret.base_kernel_files:  # is mixed build
+        # This to_list() is acceptable because GKI's outs/module_outs is a small list
+        symvers_srcs = [
+            file
+            for file in kbuild_mixed_tree_ret.base_kernel_files.to_list()
+            if file.basename == "vmlinux.symvers"
+        ]
+        cmd += """
+            if [[ ! -f ${{OUT_DIR}}/Module.symvers ]]; then
+                if [[ ! -f ${{OUT_DIR}}/modules-only.symvers ]]; then
+                    echo "ERROR: Can't generate Module.symvers because Kbuild did not generate modules-only.symvers." >&2
+                    exit 1
+                fi
+                cat {symvers_srcs} ${{OUT_DIR}}/modules-only.symvers > ${{OUT_DIR}}/Module.symvers
+            fi
+        """.format(
+            symvers_srcs = " ".join([file.path for file in symvers_srcs]),
+        )
+        inputs += symvers_srcs
+
+    return struct(
+        inputs = inputs,
+        tools = [],
+        cmd = cmd,
+        outputs = [],
     )
 
 def _get_modinst_step(ctx, modules_staging_dir):
@@ -1274,11 +1747,9 @@ def _build_main_action(
         ctx,
         kbuild_mixed_tree_ret,
         all_output_names,
-        all_module_names_file,
-        all_module_basenames_file,
-        check_toolchain_outs):
+        all_module_basenames_file):
     """Adds the main action for the `kernel_build`."""
-    base_kernel_all_module_names_file = _get_base_kernel_all_module_names_file(ctx)
+    base_kernel_all_module_names = _get_base_kernel_all_module_names(ctx)
 
     # Declare outputs.
     ## Declare outputs based on the *outs attributes
@@ -1287,8 +1758,7 @@ def _build_main_action(
     ## Declare implicit outputs of the command
     ## This is like ctx.actions.declare_directory(ctx.label.name) without actually declaring it.
     ruledir = paths.join(
-        ctx.bin_dir.path,
-        paths.dirname(ctx.build_file_path),
+        utils.package_bin_dir(ctx),
         ctx.label.name,
     )
 
@@ -1310,7 +1780,15 @@ def _build_main_action(
     modules_staging_dir = modules_staging_archive_self.dirname + "/staging"
 
     # Individual steps of the final command.
-    interceptor_step = _get_interceptor_step(ctx)
+    pack_generated_headers_for_module_step = _pack_generated_headers_for_module_step(
+        base_kernel = base_kernel_utils.get_base_kernel(ctx),
+        generated_headers_for_module = ctx.attr.generated_headers_for_module,
+    )
+    gen_symvers_step = _gen_symvers_step(
+        ctx = ctx,
+        all_output_names_minus_modules = all_output_names.non_modules,
+        kbuild_mixed_tree_ret = kbuild_mixed_tree_ret,
+    )
     cache_dir_step = cache_dir.get_step(
         ctx = ctx,
         common_config_tags = ctx.attr.config[KernelEnvAttrInfo].common_config_tags,
@@ -1325,7 +1803,7 @@ def _build_main_action(
         has_any_modules = bool(all_output_names.modules),
         modules_staging_dir = modules_staging_dir,
         ruledir = ruledir,
-        all_module_names_file = all_module_names_file,
+        all_module_names = all_output_names.modules,
     )
     grab_unstripped_modules_step = _get_grab_unstripped_modules_step(
         ctx = ctx,
@@ -1341,14 +1819,14 @@ def _build_main_action(
     copy_module_symvers_step = _get_copy_module_symvers_step(ctx)
     check_remaining_modules_step = _get_check_remaining_modules_step(
         ctx = ctx,
-        all_module_names_file = all_module_names_file,
-        base_kernel_all_module_names_file = base_kernel_all_module_names_file,
+        all_module_names = all_output_names.modules,
+        base_kernel_all_module_names = base_kernel_all_module_names,
         modules_staging_dir = modules_staging_dir,
     )
     steps = (
-        interceptor_step,
         cache_dir_step,
         modinst_step,
+        pack_generated_headers_for_module_step,
         grab_intree_modules_step,
         grab_unstripped_modules_step,
         grab_symtypes_step,
@@ -1362,8 +1840,8 @@ def _build_main_action(
     )
 
     # Build the command for the main action.
-    command = ctx.attr.config[KernelEnvAndOutputsInfo].get_setup_script(
-        data = ctx.attr.config[KernelEnvAndOutputsInfo].data,
+    command = kernel_utils.setup_serialized_env_cmd(
+        serialized_env_info = ctx.attr.config[KernelSerializedEnvInfo],
         restore_out_dir_cmd = cache_dir_step.cmd,
     )
 
@@ -1371,7 +1849,9 @@ def _build_main_action(
     command += """
            {kbuild_mixed_tree_cmd}
          # Actual kernel build
-           {interceptor_command_prefix} make -C ${{KERNEL_DIR}} ${{TOOL_ARGS}} O=${{OUT_DIR}} {make_goals}
+           make -C ${{KERNEL_DIR}} ${{TOOL_ARGS}} O=${{OUT_DIR}} {make_goals}
+         # Generate .symvers files that might be missing from Kbuild.
+           {gen_symvers_cmd}
          # Install modules
            {modinst_cmd}
          # Archive headers in OUT_DIR
@@ -1382,6 +1862,8 @@ def _build_main_action(
                        --transform "s,.*$OUT_DIR,,"                     \
                        --transform "s,^/,,"                             \
                        --null -T -
+         # Separately archive headers in OUT_DIR for building modules
+           {pack_generated_headers_for_module_cmd}
          # Grab outputs. If unable to find from OUT_DIR, look at KBUILD_MIXED_TREE as well.
            {search_and_cp_output} --srcdir ${{OUT_DIR}} {kbuild_mixed_tree_arg} {dtstree_arg} --dstdir {ruledir} {all_output_names_minus_modules}
          # Archive modules_staging_dir
@@ -1413,6 +1895,7 @@ def _build_main_action(
          # Create last_build symlink in cache_dir
            {cache_dir_post_cmd}
          """.format(
+        gen_symvers_cmd = gen_symvers_step.cmd,
         cache_dir_post_cmd = cache_dir_step.post_cmd,
         kbuild_mixed_tree_cmd = kbuild_mixed_tree_ret.cmd,
         search_and_cp_output = ctx.executable._search_and_cp_output.path,
@@ -1421,6 +1904,7 @@ def _build_main_action(
         ruledir = ruledir,
         all_output_names_minus_modules = " ".join(all_output_names.non_modules),
         modinst_cmd = modinst_step.cmd,
+        pack_generated_headers_for_module_cmd = pack_generated_headers_for_module_step.cmd,
         grab_intree_modules_cmd = grab_intree_modules_step.cmd,
         grab_unstripped_intree_modules_cmd = grab_unstripped_modules_step.cmd,
         grab_symtypes_cmd = grab_symtypes_step.cmd,
@@ -1433,7 +1917,6 @@ def _build_main_action(
         modules_staging_dir = modules_staging_dir,
         modules_staging_archive_self = modules_staging_archive_self.path,
         out_dir_kernel_headers_tar = out_dir_kernel_headers_tar.path,
-        interceptor_command_prefix = interceptor_step.command_prefix,
         label = ctx.label,
         make_goals = " ".join(make_goals),
         copy_module_symvers_cmd = copy_module_symvers_step.cmd,
@@ -1443,10 +1926,10 @@ def _build_main_action(
     transitive_inputs = [target.files for target in ctx.attr.srcs]
     transitive_inputs += [target.files for target in ctx.attr.deps]
     transitive_inputs.append(
-        ctx.attr.config[KernelEnvAndOutputsInfo].inputs,
+        ctx.attr.config[KernelSerializedEnvInfo].inputs,
     )
-    inputs = [] + check_toolchain_outs
-    inputs += kbuild_mixed_tree_ret.outputs
+    transitive_inputs.append(kbuild_mixed_tree_ret.inputs)
+    inputs = []
     for step in steps:
         inputs += step.inputs
 
@@ -1455,7 +1938,7 @@ def _build_main_action(
         ctx.executable._search_and_cp_output,
     ]
     transitive_tools = [
-        ctx.attr.config[KernelEnvAndOutputsInfo].tools,
+        ctx.attr.config[KernelSerializedEnvInfo].tools,
     ]
     for step in steps:
         tools += step.tools
@@ -1470,19 +1953,13 @@ def _build_main_action(
     for step in steps:
         command_outputs += step.outputs
 
-    if ctx.file.src_protected_exports_list:
-        inputs.append(ctx.file.src_protected_exports_list)
-
-    if ctx.file.src_protected_modules_list:
-        inputs.append(ctx.file.src_protected_modules_list)
-
     debug.print_scripts(ctx, command)
     ctx.actions.run_shell(
         mnemonic = "KernelBuild",
         inputs = depset(_uniq(inputs), transitive = transitive_inputs),
         outputs = command_outputs,
         tools = depset(_uniq(tools), transitive = transitive_tools),
-        progress_message = "Building kernel {}".format(_progress_message_suffix(ctx)),
+        progress_message = "Building kernel{}".format(_progress_message_suffix(ctx)),
         command = command,
         execution_requirements = kernel_utils.local_exec_requirements(ctx),
     )
@@ -1490,7 +1967,6 @@ def _build_main_action(
     return struct(
         all_output_files = all_output_files,
         out_dir_kernel_headers_tar = out_dir_kernel_headers_tar,
-        interceptor_output = interceptor_step.output_file,
         modules_staging_archive_self = modules_staging_archive_self,
         unstripped_dir = grab_unstripped_modules_step.unstripped_dir,
         ruledir = ruledir,
@@ -1501,94 +1977,153 @@ def _build_main_action(
         gcno_mapping = grab_gcno_step.gcno_mapping,
         gcno_dir = grab_gcno_step.gcno_dir,
         module_symvers_outputs = copy_module_symvers_step.outputs,
+        generated_headers_for_module_archive = pack_generated_headers_for_module_step.archive,
     )
 
-def _env_and_outputs_info_get_setup_script(data, restore_out_dir_cmd):
-    """Setup script generator for `KernelEnvAndOutputsInfo`.
+def create_serialized_env_info(
+        ctx,
+        setup_script_name,
+        pre_info,
+        outputs,
+        fake_system_map,
+        extra_restore_outputs_cmd,
+        extra_inputs):
+    """Creates an KernelSerializedEnvInfo.
 
     Args:
-        data: `data` from `KernelEnvAndOutputsInfo`
-        restore_out_dir_cmd: See `KernelEnvAndOutputsInfo`. Provided by user of the info.
-    Returns:
-        The setup script."""
-    pre_info = data.pre_info
-    restore_outputs_cmd = data.restore_outputs_cmd
-
-    script = pre_info.get_setup_script(
-        data = pre_info.data,
-        restore_out_dir_cmd = restore_out_dir_cmd,
-    )
-    script += restore_outputs_cmd
-
-    return script
-
-def _create_env_and_outputs_info(pre_info, restore_outputs_cmd_deps, restore_outputs_cmd):
-    """Creates an KernelEnvAndOutputsInfo.
-
-    Args:
-        pre_info: pre setup script and dependencies
-        restore_outputs_cmd_deps: list of outputs to restore
-        restore_outputs_cmd: command to restore these outputs
+        ctx: ctx,
+        setup_script_name: name of the setup script
+        pre_info: KernelSerializedEnvInfo
+        outputs: dictionary where
+            keys are `File`, and values are the relative paths under $OUT_DIR as the
+            destination
+        fake_system_map: Whether to create a fake `$OUT_DIR/System.map`
+        extra_restore_outputs_cmd: Extra CMD to restore outputs
+        extra_inputs: a depset attached to `inputs` of returned object
 
     Returns:
-        A KernelEnvAndOutputsInfo that runs pre_info, then restore outputs given the list of
+        A KernelSerializedEnvInfo that runs pre_info, then restore outputs given the list of
         outputs and cmd."""
-    return KernelEnvAndOutputsInfo(
-        get_setup_script = _env_and_outputs_info_get_setup_script,
+
+    restore_outputs_cmd = \
+        _get_serialized_env_info_setup_restore_outputs_command(
+            outputs = outputs,
+            fake_system_map = fake_system_map,
+        )
+    restore_outputs_cmd += extra_restore_outputs_cmd
+
+    setup_script = ctx.actions.declare_file(setup_script_name)
+    setup_script_cmd = """
+        if [ -n "${{BUILD_WORKSPACE_DIRECTORY}}" ] || [ "${{BAZEL_TEST}}" = "1" ]; then
+            . {pre_setup_script_short}
+        else
+            . {pre_setup_script}
+        fi
+        {restore_outputs_cmd}
+    """.format(
+        pre_setup_script = pre_info.setup_script.path,
+        pre_setup_script_short = pre_info.setup_script.short_path,
+        restore_outputs_cmd = restore_outputs_cmd,
+    )
+    ctx.actions.write(
+        output = setup_script,
+        content = setup_script_cmd,
+    )
+    return KernelSerializedEnvInfo(
+        setup_script = setup_script,
         inputs = depset(
-            restore_outputs_cmd_deps,
-            transitive = [pre_info.inputs],
+            [setup_script],
+            transitive = [
+                pre_info.inputs,
+                extra_inputs,
+                depset(outputs.keys()),
+            ],
         ),
         tools = pre_info.tools,
-        data = struct(
-            pre_info = pre_info,
-            restore_outputs_cmd = restore_outputs_cmd,
-        ),
     )
+
+def _get_serialized_env_info_setup_restore_outputs_command(outputs, fake_system_map):
+    """Returns the `restore_outputs` command for the environment to build kernel_module.
+
+    Args:
+        outputs: dictionary where
+            keys are `File`, and values are the relative paths under $OUT_DIR as the
+            destinastion
+        fake_system_map: Whether to create a fake `$OUT_DIR/System.map`
+    Returns:
+        the `restore_outputs` command for the environment to build kernel_module.
+    """
+
+    cmd = ""
+    if outputs:
+        cmd += """
+            # Restore kernel build outputs
+        """
+    for dep, relpath in outputs.items():
+        cmd += """
+            mkdir -p $(dirname ${{OUT_DIR}}/{relpath})
+            rsync -aL {dep} ${{OUT_DIR}}/{relpath}
+        """.format(
+            dep = dep.path,
+            relpath = relpath,
+        )
+
+    # If System.map does not already exist, create a fake System.map because
+    # `make modules` does not need it. For kernel_module(),
+    # make modules_install needs it, but we aren't running depmod in
+    # kernel_module, so a fake one is good enough.
+    if fake_system_map:
+        cmd += """
+            touch ${OUT_DIR}/System.map
+        """
+
+    return cmd
 
 def _create_infos(
         ctx,
         kbuild_mixed_tree_ret,
-        all_module_names_file,
+        all_module_names,
         main_action_ret,
         modules_staging_archive,
-        toolchain_version_out,
         kmi_strict_mode_out,
-        kmi_symbol_list_violations_check_out):
+        kmi_symbol_list_violations_check_out,
+        module_scripts_archive,
+        module_srcs):
     """Creates and returns a list of provided infos that the `kernel_build` target should return.
 
     Args:
         ctx: ctx
         kbuild_mixed_tree_ret: from `_create_kbuild_mixed_tree`
-        all_module_names_file: A file containing all module names
+        all_module_names: `module_outs` + `module_implicit_outs`
         main_action_ret: from `_build_main_action`
         modules_staging_archive: from `_repack_modules_staging_archive`
-        toolchain_version_out: from `_kernel_build_dump_toolchain_version`
         kmi_strict_mode_out: from `_kmi_symbol_list_strict_mode`
         kmi_symbol_list_violations_check_out: from `_kmi_symbol_list_violations_check`
+        module_srcs: from `kernel_utils.filter_module_srcs`
+        module_scripts_archive: from `_create_module_scripts_archive`
     """
 
     base_kernel = base_kernel_utils.get_base_kernel(ctx)
 
     all_output_files = main_action_ret.all_output_files
 
-    # Only outs and internal_outs are needed. But for simplicity, copy the full {ruledir}
-    # which includes module_outs and implicit_outs too.
-    env_and_outputs_info_dependencies = []
-    for d in all_output_files.values():
-        env_and_outputs_info_dependencies += d.values()
-    env_and_outputs_info_dependencies += kbuild_mixed_tree_ret.outputs
+    # outs and internal_outs are needed. implicit_outs are needed to
+    # build GKI's system_dlkm image to sign modules. Modules are not needed.
+    serialized_env_info_dependencies = list(all_output_files["outs"].values())
+    serialized_env_info_dependencies += all_output_files["internal_outs"].values()
+    serialized_env_info_dependencies += all_output_files["implicit_outs"].values()
 
-    env_and_outputs_info_setup_restore_outputs = """
-         # Restore kernel build outputs
-           rsync -aL --chmod=D+w {ruledir}/* ${{OUT_DIR}}/
-           """.format(ruledir = main_action_ret.ruledir)
-    env_and_outputs_info_setup_restore_outputs += kbuild_mixed_tree_ret.cmd
-
-    env_and_outputs_info = _create_env_and_outputs_info(
-        pre_info = ctx.attr.config[KernelEnvAndOutputsInfo],
-        restore_outputs_cmd_deps = env_and_outputs_info_dependencies,
-        restore_outputs_cmd = env_and_outputs_info_setup_restore_outputs,
+    serialized_env_info = create_serialized_env_info(
+        ctx = ctx,
+        setup_script_name = "{name}/{name}_setup.sh".format(name = ctx.attr.name),
+        pre_info = ctx.attr.config[KernelSerializedEnvInfo],
+        outputs = {
+            dep: paths.relativize(dep.path, main_action_ret.ruledir)
+            for dep in serialized_env_info_dependencies
+        },
+        fake_system_map = False,
+        extra_restore_outputs_cmd = kbuild_mixed_tree_ret.cmd,
+        extra_inputs = kbuild_mixed_tree_ret.inputs,
     )
 
     orig_env_info = ctx.attr.config[KernelBuildOriginalEnvInfo]
@@ -1597,77 +2132,112 @@ def _create_infos(
         out_dir_kernel_headers_tar = main_action_ret.out_dir_kernel_headers_tar,
         outs = depset(all_output_files["outs"].values()),
         base_kernel_files = kbuild_mixed_tree_ret.base_kernel_files,
-        interceptor_output = main_action_ret.interceptor_output,
     )
 
     kernel_build_uname_info = KernelBuildUnameInfo(
         kernel_release = all_output_files["internal_outs"]["include/config/kernel.release"],
     )
 
-    module_srcs = kernel_utils.filter_module_srcs(ctx.files.srcs)
-
-    ext_mod_env_and_outputs_info_deps = all_output_files["internal_outs"].values()
-
-    # Create a fake System.map because `make modules` does not need it. For kernel_module(),
-    # make modules_install needs it, but we aren't running depmod in kernel_module, so a fake one
-    # is good enough.
-    ext_mod_env_and_outputs_info_setup_restore_outputs = """
-        # Fake System.map for kernel_module
-          touch ${OUT_DIR}/System.map
-    """
-    ext_mod_env_and_outputs_info_setup_restore_outputs += """
-        # Restore kernel build outputs necessary for building external modules
-    """
-    for dep in ext_mod_env_and_outputs_info_deps:
-        relpath = paths.relativize(dep.path, main_action_ret.ruledir)
-        ext_mod_env_and_outputs_info_setup_restore_outputs += """
-            mkdir -p $(dirname ${{OUT_DIR}}/{relpath})
-            rsync -aL {dep} ${{OUT_DIR}}/{relpath}
-        """.format(
-            dep = dep.path,
-            relpath = relpath,
-        )
+    extract_module_generated_archive_cmd = ""
+    module_env_extra_inputs_direct = []
+    if main_action_ret.generated_headers_for_module_archive:
+        extract_module_generated_archive_cmd = """
+            tar xf {} -C ${{OUT_DIR}}
+        """.format(main_action_ret.generated_headers_for_module_archive.path)
+        module_env_extra_inputs_direct.append(main_action_ret.generated_headers_for_module_archive)
 
     # For kernel_module()
-    ext_mod_env_and_outputs_info = _create_env_and_outputs_info(
-        pre_info = ctx.attr.modules_prepare[KernelEnvAndOutputsInfo],
-        restore_outputs_cmd_deps = ext_mod_env_and_outputs_info_deps,
-        restore_outputs_cmd = ext_mod_env_and_outputs_info_setup_restore_outputs,
+    ext_mod_serialized_env_info_deps = all_output_files["internal_outs"].values()
+    mod_min_env = create_serialized_env_info(
+        ctx = ctx,
+        setup_script_name = "{name}/{name}_mod_min_setup.sh".format(name = ctx.attr.name),
+        pre_info = ctx.attr.modules_prepare[KernelSerializedEnvInfo],
+        outputs = {
+            dep: paths.relativize(dep.path, main_action_ret.ruledir)
+            for dep in ext_mod_serialized_env_info_deps
+        },
+        fake_system_map = True,
+        extra_restore_outputs_cmd = extract_module_generated_archive_cmd,
+        extra_inputs = depset(
+            module_env_extra_inputs_direct,
+            transitive = [
+                module_srcs.module_scripts,
+            ],
+        ),
     )
 
-    # For kernel_module() that require all kernel_build outputs
-    ext_mod_env_and_all_outputs_info = _create_env_and_outputs_info(
-        pre_info = ctx.attr.modules_prepare[KernelEnvAndOutputsInfo],
-        restore_outputs_cmd_deps = env_and_outputs_info_dependencies,
-        restore_outputs_cmd = env_and_outputs_info_setup_restore_outputs,
+    # External modules do not need implicit_outs because they are unsigned.
+    ext_mod_full_serialized_env_info_dependencies = list(all_output_files["outs"].values())
+    ext_mod_full_serialized_env_info_dependencies += all_output_files["internal_outs"].values()
+
+    # For kernel_module() that require all kernel_build outputs and kernel_modules_install()
+    mod_full_env = create_serialized_env_info(
+        ctx = ctx,
+        setup_script_name = "{name}/{name}_mod_full_setup.sh".format(name = ctx.attr.name),
+        pre_info = ctx.attr.modules_prepare[KernelSerializedEnvInfo],
+        outputs = {
+            dep: paths.relativize(dep.path, main_action_ret.ruledir)
+            for dep in ext_mod_full_serialized_env_info_dependencies
+        },
+        fake_system_map = False,
+        extra_restore_outputs_cmd = extract_module_generated_archive_cmd + kbuild_mixed_tree_ret.cmd,
+        extra_inputs = depset(
+            module_env_extra_inputs_direct,
+            transitive = [
+                kbuild_mixed_tree_ret.inputs,
+                module_srcs.module_scripts,
+            ],
+        ),
     )
 
-    # For kernel_modules_install()
-    ext_modinst_env_and_outputs_info = _create_env_and_outputs_info(
-        pre_info = ctx.attr.modules_prepare[KernelEnvAndOutputsInfo],
-        restore_outputs_cmd_deps = env_and_outputs_info_dependencies,
-        restore_outputs_cmd = env_and_outputs_info_setup_restore_outputs,
+    # For ddk_config()
+    ddk_config_env = create_serialized_env_info(
+        ctx = ctx,
+        setup_script_name = "{name}/{name}_ddk_config_setup.sh".format(name = ctx.attr.name),
+        pre_info = ctx.attr.config[KernelSerializedEnvInfo],
+        outputs = {},
+        fake_system_map = False,
+        extra_restore_outputs_cmd = "",
+        extra_inputs = depset(transitive = [
+            module_srcs.module_scripts,
+            module_srcs.module_kconfig,
+        ]),
     )
+
+    ddk_module_defconfig_fragments = depset(transitive = [
+        target.files
+        for target in ctx.attr.ddk_module_defconfig_fragments
+    ])
 
     kernel_build_module_info = KernelBuildExtModuleInfo(
         modules_staging_archive = modules_staging_archive,
         module_hdrs = module_srcs.module_hdrs,
-        module_scripts = module_srcs.module_scripts,
-        module_kconfig = module_srcs.module_kconfig,
-        config_env_and_outputs_info = ctx.attr.config[KernelEnvAndOutputsInfo],
-        modules_env_and_minimal_outputs_info = ext_mod_env_and_outputs_info,
-        modules_env_and_all_outputs_info = ext_mod_env_and_all_outputs_info,
-        modules_install_env_and_outputs_info = ext_modinst_env_and_outputs_info,
+        ddk_config_env = ddk_config_env,
+        mod_min_env = mod_min_env,
+        mod_full_env = mod_full_env,
+        modinst_env = mod_full_env,
         collect_unstripped_modules = ctx.attr.collect_unstripped_modules,
         strip_modules = ctx.attr.strip_modules,
+        ddk_module_defconfig_fragments = ddk_module_defconfig_fragments,
+    )
+
+    base_kernel_for_ddk_headers = base_kernel_utils.get_base_kernel_for_ddk_headers(ctx)
+    ddk_headers_info = ddk_headers_common_impl(
+        ctx.label,
+        # Because of left-to-right ordering, put DdkHeadersInfo from base_kernel
+        # at the end of the direct list so it has a lower priority.
+        ctx.attr.ddk_module_headers + ([base_kernel_for_ddk_headers] if base_kernel_for_ddk_headers else []),
+        [],
+        [],
     )
 
     kernel_uapi_depsets = []
     if base_kernel:
         kernel_uapi_depsets.append(base_kernel[KernelBuildUapiInfo].kernel_uapi_headers)
     kernel_uapi_depsets.append(ctx.attr.kernel_uapi_headers.files)
+    kernel_uapi_headers_depset = depset(transitive = kernel_uapi_depsets, order = "postorder")
     kernel_build_uapi_info = KernelBuildUapiInfo(
-        kernel_uapi_headers = depset(transitive = kernel_uapi_depsets, order = "postorder"),
+        kernel_uapi_headers = kernel_uapi_headers_depset,
     )
 
     if ctx.files.combined_abi_symbollist:
@@ -1680,11 +2250,8 @@ def _create_infos(
     kernel_build_abi_info = KernelBuildAbiInfo(
         trim_nonlisted_kmi = trim_nonlisted_kmi_utils.get_value(ctx),
         combined_abi_symbollist = combined_abi_symbollist,
-        module_outs_file = all_module_names_file,
         modules_staging_archive = modules_staging_archive,
         base_modules_staging_archive = base_kernel_utils.get_base_modules_staging_archive(ctx),
-        src_protected_exports_list = ctx.file.src_protected_exports_list,
-        src_protected_modules_list = ctx.file.src_protected_modules_list,
         src_kmi_symbol_list = ctx.file.src_kmi_symbol_list,
         kmi_strict_mode_out = kmi_strict_mode_out,
     )
@@ -1700,27 +2267,44 @@ def _create_infos(
     )
 
     in_tree_modules_info = KernelBuildInTreeModulesInfo(
-        module_outs_file = all_module_names_file,
+        all_module_names = all_module_names,
     )
 
-    images_info = KernelImagesInfo(base_kernel_label = base_kernel.label if base_kernel else None)
+    images_info = KernelImagesInfo(
+        base_kernel_label = base_kernel.label if base_kernel else None,
+        outs = depset(all_output_files["outs"].values()),
+        base_kernel_files = kbuild_mixed_tree_ret.base_kernel_files,
+    )
 
     gcov_info = GcovInfo(
         gcno_mapping = main_action_ret.gcno_mapping,
         gcno_dir = main_action_ret.gcno_dir,
     )
 
+    rustavailable_out = rustavailable(
+        serialized_env_info = ctx.attr.config[KernelSerializedEnvInfo],
+        inputs = depset(
+            transitive =
+                [target.files for target in ctx.attr.srcs] + [target.files for target in ctx.attr.deps],
+        ),
+    )
+
     output_group_kwargs = {}
     for d in all_output_files.values():
         output_group_kwargs.update({name: depset([file]) for name, file in d.items()})
+
+    # TODO(b/291918087): Drop after common_kernels no longer use kernel_filegroup.
+    #   These files should already be in kernel_filegroup_declaration.
     output_group_kwargs["modules_staging_archive"] = depset([modules_staging_archive])
-    output_group_kwargs[MODULE_OUTS_FILE_OUTPUT_GROUP] = depset([all_module_names_file])
-    output_group_kwargs[TOOLCHAIN_VERSION_FILENAME] = depset([toolchain_version_out])
+    output_group_kwargs["rustavailable"] = depset([rustavailable_out])
     output_group_info = OutputGroupInfo(**output_group_kwargs)
 
     kbuild_mixed_tree_files = all_output_files["outs"].values() + all_output_files["module_outs"].values()
     kbuild_mixed_tree_info = KernelBuildMixedTreeInfo(
         files = depset(kbuild_mixed_tree_files),
+    )
+    generated_headers_for_module_info = KernelBuildGeneratedHeadersForModuleInfo(
+        archive = main_action_ret.generated_headers_for_module_archive,
     )
 
     cmds_info = KernelCmdsInfo(
@@ -1735,27 +2319,67 @@ def _create_infos(
         )]),
     )
 
+    modules_prepare_archive = utils.find_file(
+        _MODULES_PREPARE_ARCHIVE,
+        ctx.files.modules_prepare,
+        what = ctx.label,
+        required = True,
+    )
+
+    filegroup_decl_info = KernelBuildFilegroupDeclInfo(
+        filegroup_srcs = depset(all_output_files["outs"].values() +
+                                all_output_files["module_outs"].values()),
+        all_module_names = all_module_names,
+        modules_staging_archive = modules_staging_archive,
+        toolchain_version = ctx.attr.config[KernelToolchainInfo].toolchain_version,
+        kernel_release = all_output_files["internal_outs"]["include/config/kernel.release"],
+        modules_prepare_archive = modules_prepare_archive,
+        collect_unstripped_modules = ctx.attr.collect_unstripped_modules,
+        strip_modules = ctx.attr.strip_modules,
+        ddk_module_defconfig_fragments = ddk_module_defconfig_fragments,
+        kernel_uapi_headers = kernel_uapi_headers_depset,
+        arch = ctx.attr.arch,
+        env_setup_script = ctx.attr.config[KernelConfigInfo].env_setup_script,
+        config_out_dir = ctx.file.config,
+        outs = depset(all_output_files["outs"].values()),
+        internal_outs = depset(all_output_files["internal_outs"].values()),
+        ruledir = main_action_ret.ruledir,
+        module_env_archive = module_scripts_archive,
+        has_base_kernel = base_kernel_utils.get_base_kernel(ctx) != None,
+        copy_module_symvers_outputs = main_action_ret.module_symvers_outputs,
+        generated_headers_for_module_archive = main_action_ret.generated_headers_for_module_archive,
+        defconfig_info = ctx.attr.config[DefconfigInfo],
+        defconfig_fragments_info = ctx.attr.config[DefconfigFragmentsInfo],
+    )
+
     default_info_files = all_output_files["outs"].values() + all_output_files["module_outs"].values()
-    default_info_files.append(all_module_names_file)
     if kmi_strict_mode_out:
         default_info_files.append(kmi_strict_mode_out)
     default_info_files.extend(main_action_ret.module_symvers_outputs)
+    if ctx.attr.keep_dot_config:
+        default_info_files.append(_get_dot_config(
+            config_out_dir = ctx.file.config,
+            hermetic_tools = hermetic_toolchain.get(ctx),
+        ))
     default_info_files.extend(main_action_ret.gcno_outputs)
     if kmi_symbol_list_violations_check_out:
         default_info_files.append(kmi_symbol_list_violations_check_out)
-    if ctx.file.src_protected_modules_list:
-        default_info_files.append(ctx.file.src_protected_modules_list)
     default_info = DefaultInfo(
         files = depset(default_info_files),
         # For kernel_build_test
         runfiles = ctx.runfiles(files = default_info_files),
     )
+    module_symvers_file_info = ModuleSymversFileInfo(
+        module_symvers = depset(main_action_ret.module_symvers_outputs),
+    )
 
     return [
         cmds_info,
-        env_and_outputs_info,
+        ddk_headers_info,
+        serialized_env_info,
         orig_env_info,
         kbuild_mixed_tree_info,
+        generated_headers_for_module_info,
         kernel_build_info,
         kernel_build_module_info,
         kernel_build_uapi_info,
@@ -1765,25 +2389,22 @@ def _create_infos(
         in_tree_modules_info,
         images_info,
         gcov_info,
+        filegroup_decl_info,
         compile_commands_info,
         ctx.attr.config[KernelEnvAttrInfo],
         ctx.attr.config[KernelToolchainInfo],
+        ctx.attr.config[DefconfigInfo],
+        ctx.attr.config[DefconfigFragmentsInfo],
         output_group_info,
         default_info,
+        module_symvers_file_info,
     ]
 
 def _kernel_build_impl(ctx):
     kbuild_mixed_tree_ret = _create_kbuild_mixed_tree(ctx)
-    check_toolchain_outs = _kernel_build_check_toolchain(ctx)
+    _kernel_build_check_toolchain(ctx)
 
     all_output_names = _split_out_attrs(ctx)
-
-    # A file containing all module names
-    all_module_names_file = _write_module_names_to_file(
-        ctx,
-        ctx.label.name + MODULE_OUTS_FILE_SUFFIX,
-        all_output_names.modules,
-    )
 
     # A file containing the basenames of the modules
     all_module_basenames_file = _write_module_names_to_file(
@@ -1796,9 +2417,7 @@ def _kernel_build_impl(ctx):
         ctx = ctx,
         kbuild_mixed_tree_ret = kbuild_mixed_tree_ret,
         all_output_names = all_output_names,
-        all_module_names_file = all_module_names_file,
         all_module_basenames_file = all_module_basenames_file,
-        check_toolchain_outs = check_toolchain_outs,
     )
 
     modules_staging_archive = _repack_modules_staging_archive(
@@ -1807,25 +2426,31 @@ def _kernel_build_impl(ctx):
         all_module_basenames_file = all_module_basenames_file,
     )
 
-    toolchain_version_out = _kernel_build_dump_toolchain_version(ctx)
-
     kmi_strict_mode_out = _kmi_symbol_list_strict_mode(
-        ctx,
-        main_action_ret.all_output_files,
-        all_module_names_file,
+        ctx = ctx,
+        all_output_files = main_action_ret.all_output_files,
+        all_module_names = all_output_names.modules,
     )
 
     kmi_symbol_list_violations_check_out = _kmi_symbol_list_violations_check(ctx, modules_staging_archive)
 
+    module_srcs = kernel_utils.filter_module_srcs(ctx.files.srcs)
+
+    module_scripts_archive = _create_module_scripts_archive(
+        ctx = ctx,
+        module_srcs = module_srcs,
+    )
+
     infos = _create_infos(
         ctx = ctx,
         kbuild_mixed_tree_ret = kbuild_mixed_tree_ret,
-        all_module_names_file = all_module_names_file,
+        all_module_names = all_output_names.modules,
         main_action_ret = main_action_ret,
         modules_staging_archive = modules_staging_archive,
-        toolchain_version_out = toolchain_version_out,
         kmi_strict_mode_out = kmi_strict_mode_out,
         kmi_symbol_list_violations_check_out = kmi_symbol_list_violations_check_out,
+        module_scripts_archive = module_scripts_archive,
+        module_srcs = module_srcs,
     )
 
     return infos
@@ -1833,10 +2458,12 @@ def _kernel_build_impl(ctx):
 def _kernel_build_additional_attrs():
     return dicts.add(
         kernel_config_settings.of_kernel_build(),
+        trim_nonlisted_kmi_utils.attrs(),
         base_kernel_utils.non_config_attrs(),
         cache_dir.attrs(),
     )
 
+# Sync with kleaf/bazel.py
 _kernel_build = rule(
     implementation = _kernel_build_impl,
     doc = "Defines a kernel build target.",
@@ -1844,15 +2471,21 @@ _kernel_build = rule(
         "config": attr.label(
             mandatory = True,
             providers = [
-                KernelEnvAndOutputsInfo,
+                DefconfigInfo,
+                DefconfigFragmentsInfo,
+                KernelSerializedEnvInfo,
                 KernelEnvAttrInfo,
                 KernelEnvMakeGoalsInfo,
                 KernelToolchainInfo,
             ],
             doc = "the kernel_config target",
+            allow_single_file = True,
         ),
         "keep_module_symvers": attr.bool(
             doc = "If true, a copy of `Module.symvers` is kept, with the name `{name}_Module.symvers`",
+        ),
+        "keep_dot_config": attr.bool(
+            doc = "If true, a copy of `.config` is kept, with the name `{name}_dot_config`",
         ),
         "srcs": attr.label_list(mandatory = True, doc = "kernel sources", allow_files = True),
         "outs": attr.string_list(),
@@ -1880,7 +2513,6 @@ _kernel_build = rule(
             allow_files = True,
         ),
         "collect_unstripped_modules": attr.bool(),
-        "enable_interceptor": attr.bool(),
         "_verify_ksymtab": attr.label(
             default = "//build/kernel:abi_verify_ksymtab",
             executable = True,
@@ -1905,7 +2537,7 @@ _kernel_build = rule(
         # dependencies so KernelBuildExtModuleInfo and KernelBuildUapiInfo works.
         # There are no real dependencies. Bazel does not build these targets before building the
         # `_kernel_build` target.
-        "modules_prepare": attr.label(providers = [KernelEnvAndOutputsInfo]),
+        "modules_prepare": attr.label(providers = [KernelSerializedEnvInfo]),
         "kernel_uapi_headers": attr.label(),
         "combined_abi_symbollist": attr.label(
             doc = """The **combined** `abi_symbollist` file, consist of `kmi_symbol_list` and
@@ -1913,46 +2545,43 @@ _kernel_build = rule(
             allow_files = True,
         ),
         "strip_modules": attr.bool(default = False, doc = "if set, debug information won't be kept for distributed modules.  Note, modules will still be stripped when copied into the ramdisk."),
-        "src_protected_exports_list": attr.label(allow_single_file = True),
-        "src_protected_modules_list": attr.label(allow_single_file = True),
         "src_kmi_symbol_list": attr.label(allow_single_file = True),
+        "pack_module_env": attr.bool(default = False, doc = "Create `<name>_module_scripts.tar.gz`."),
+        "sanitizers": attr.string_list(
+            allow_empty = False,
+            default = ["default"],
+        ),
+        "ddk_module_defconfig_fragments": attr.label_list(
+            doc = "Additional defconfig fragments for dependant DDK modules.",
+            allow_empty = True,
+            allow_files = True,
+        ),
+        "ddk_module_headers": attr.label_list(
+            doc = "Additional `ddk_headers` for dependant DDK modules.",
+            providers = [DdkHeadersInfo],
+        ),
+        "arch": attr.string(),
+        "generated_headers_for_module": attr.string_list(),
     } | _kernel_build_additional_attrs() | gcov_attrs(),
     toolchains = [hermetic_toolchain.type],
+    subrules = [
+        _get_dot_config,
+        _pack_generated_headers_for_module_step,
+        rustavailable,
+    ],
 )
 
 def _kernel_build_check_toolchain(ctx):
-    """Checks toolchain_version is the same as base_kernel.
-
-    Returns:
-        A list, which may or may not contain a [File](https://bazel.build/rules/lib/File) that
-        checks toolchain version at execution phase when it is built. If it is an empty list,
-        no checks need to be performed at execution phase.
-    """
-
-    hermetic_tools = hermetic_toolchain.get(ctx)
+    """Checks toolchain_version is the same as base_kernel at analysis phase."""
 
     base_kernel = base_kernel_utils.get_base_kernel(ctx)
     if not base_kernel:
-        return []
+        return
 
     this_toolchain = ctx.attr.config[KernelToolchainInfo].toolchain_version
-    base_toolchain = utils.getoptattr(base_kernel[KernelToolchainInfo], "toolchain_version")
-    base_toolchain_file = utils.getoptattr(base_kernel[KernelToolchainInfo], "toolchain_version_file")
+    base_toolchain = base_kernel[KernelToolchainInfo].toolchain_version
 
-    if base_toolchain == None and base_toolchain_file == None:
-        # buildifier: disable=print
-        print(("\nWARNING: {this_label}: No check is performed between the toolchain " +
-               "version of the base build ({base_kernel}) and the toolchain version of " +
-               "{this_name} ({this_toolchain}), because the toolchain version of {base_kernel} " +
-               "is unknown.").format(
-            this_label = ctx.label,
-            base_kernel = base_kernel.label,
-            this_name = ctx.label.name,
-            this_toolchain = this_toolchain,
-        ))
-        return []
-
-    if base_toolchain != None and this_toolchain != base_toolchain:
+    if this_toolchain != base_toolchain:
         fail("""{this_label}:
 
 ERROR: `toolchain_version` is "{this_toolchain}" for "{this_label}", but
@@ -1970,56 +2599,7 @@ ERROR: `toolchain_version` is "{this_toolchain}" for "{this_label}", but
             base_toolchain = base_toolchain,
         ))
 
-    if base_toolchain_file != None:
-        out = ctx.actions.declare_file("{}_toolchain_version/toolchain_version_checked".format(ctx.label.name))
-        base_toolchain = "$(cat {})".format(base_toolchain_file.path)
-        msg = """ERROR: toolchain_version is {this_toolchain} for {this_label}, but
-       toolchain_version is {base_toolchain} for {base_kernel} (base_kernel).
-       They must use the same toolchain_version.
-
-       Fix by setting toolchain_version of {this_label} to be {base_toolchain}.
-""".format(
-            this_label = ctx.label,
-            this_toolchain = this_toolchain,
-            base_kernel = base_kernel.label,
-            base_toolchain = base_toolchain,
-        )
-        command = hermetic_tools.setup + """
-                # Check toolchain_version against base kernel
-                  if ! diff <(cat {base_toolchain_file}) <(echo "{this_toolchain}") > /dev/null; then
-                    echo "{msg}" >&2
-                    exit 1
-                  fi
-                  touch {out}
-        """.format(
-            base_toolchain_file = base_toolchain_file.path,
-            this_toolchain = this_toolchain,
-            msg = msg,
-            out = out.path,
-        )
-
-        debug.print_scripts(ctx, command, what = "check_toolchain")
-        ctx.actions.run_shell(
-            mnemonic = "KernelBuildCheckToolchain",
-            inputs = [base_toolchain_file],
-            outputs = [out],
-            tools = hermetic_tools.deps,
-            command = command,
-            progress_message = "Checking toolchain version against base kernel {}".format(_progress_message_suffix(ctx)),
-        )
-        return [out]
-    return []
-
-def _kernel_build_dump_toolchain_version(ctx):
-    this_toolchain = ctx.attr.config[KernelToolchainInfo].toolchain_version
-    out = ctx.actions.declare_file("{}_toolchain_version/{}".format(ctx.attr.name, TOOLCHAIN_VERSION_FILENAME))
-    ctx.actions.write(
-        output = out,
-        content = this_toolchain + "\n",
-    )
-    return out
-
-def _kmi_symbol_list_strict_mode(ctx, all_output_files, all_module_names_file):
+def _kmi_symbol_list_strict_mode(ctx, all_output_files, all_module_names):
     """Run for `KMI_SYMBOL_LIST_STRICT_MODE`.
     """
     if not ctx.attr._use_kmi_symbol_list_strict_mode[BuildSettingInfo].value:
@@ -2030,39 +2610,7 @@ def _kmi_symbol_list_strict_mode(ctx, all_output_files, all_module_names_file):
         ))
         return None
 
-    # Skip for the --kasan targets as they are not valid GKI release targets
-    if ctx.attr._kasan[BuildSettingInfo].value:
-        # buildifier: disable=print
-        print("\nWARNING: {this_label}: Attribute kmi_symbol_list_strict_mode\
-              IGNORED because --kasan is set!".format(this_label = ctx.label))
-        return None
-
-    # Skip for the --kasan_sw_tags targets as they are not valid GKI release targets
-    if ctx.attr._kasan_sw_tags[BuildSettingInfo].value:
-        # buildifier: disable=print
-        print("\nWARNING: {this_label}: Attribute kmi_symbol_list_strict_mode\
-              IGNORED because --kasan_sw_tags is set!".format(this_label = ctx.label))
-        return None
-
-    # Skip for the --kcsan targets as they are not valid GKI release targets
-    if ctx.attr._kcsan[BuildSettingInfo].value:
-        # buildifier: disable=print
-        print("\nWARNING: {this_label}: Attribute kmi_symbol_list_strict_mode\
-              IGNORED because --kcsan is set!".format(this_label = ctx.label))
-        return None
-
-    # Skip for the --kgdb targets as they are not valid GKI release targets
-    if ctx.attr._kgdb[BuildSettingInfo].value:
-        # buildifier: disable=print
-        print("\nWARNING: {this_label}: Attribute kmi_symbol_list_strict_mode\
-              IGNORED because --kgdb is set!".format(this_label = ctx.label))
-        return None
-
-    # Skip for --gcov builds.
-    if ctx.attr._gcov[BuildSettingInfo].value:
-        # buildifier: disable=print
-        print("\nWARNING: {this_label}: Attribute kmi_symbol_list_strict_mode\
-              IGNORED because --gcov is set!".format(this_label = ctx.label))
+    if _skip_build_checks(ctx, what = "Attribute kmi_symbol_list_strict_mode"):
         return None
 
     if not ctx.attr.kmi_symbol_list_strict_mode:
@@ -2081,28 +2629,27 @@ def _kmi_symbol_list_strict_mode(ctx, all_output_files, all_module_names_file):
 
     inputs = [
         module_symvers,
-        all_module_names_file,
     ]
     inputs += ctx.files.raw_kmi_symbol_list  # This is 0 or 1 file
-    transitive_inputs = [ctx.attr.config[KernelEnvAndOutputsInfo].inputs]
+    transitive_inputs = [ctx.attr.config[KernelSerializedEnvInfo].inputs]
     tools = [ctx.executable._verify_ksymtab]
-    transitive_tools = [ctx.attr.config[KernelEnvAndOutputsInfo].tools]
+    transitive_tools = [ctx.attr.config[KernelSerializedEnvInfo].tools]
 
     out = ctx.actions.declare_file("{}_kmi_strict_out/kmi_symbol_list_strict_mode_checked".format(ctx.attr.name))
 
-    command = ctx.attr.config[KernelEnvAndOutputsInfo].get_setup_script(
-        data = ctx.attr.config[KernelEnvAndOutputsInfo].data,
+    command = kernel_utils.setup_serialized_env_cmd(
+        serialized_env_info = ctx.attr.config[KernelSerializedEnvInfo],
         restore_out_dir_cmd = utils.get_check_sandbox_cmd(),
     )
     command += """
         {verify_ksymtab} \\
             --symvers-file {module_symvers} \\
             --raw-kmi-symbol-list {raw_kmi_symbol_list} \\
-            --objects {vmlinux_base} $(cat {all_module_names_file} | sed 's/\\.ko$//')
+            --objects {vmlinux_base} {all_module_names}
         touch {out}
     """.format(
         vmlinux_base = vmlinux.basename,  # A fancy way of saying "vmlinux"
-        all_module_names_file = all_module_names_file.path,
+        all_module_names = " ".join([m.removesuffix(".ko") for m in all_module_names]),
         verify_ksymtab = ctx.executable._verify_ksymtab.path,
         module_symvers = module_symvers.path,
         raw_kmi_symbol_list = ctx.files.raw_kmi_symbol_list[0].path,
@@ -2115,7 +2662,7 @@ def _kmi_symbol_list_strict_mode(ctx, all_output_files, all_module_names_file):
         tools = depset(tools, transitive = transitive_tools),
         outputs = [out],
         command = command,
-        progress_message = "Checking for kmi_symbol_list_strict_mode {}".format(_progress_message_suffix(ctx)),
+        progress_message = "Checking for kmi_symbol_list_strict_mode{}".format(_progress_message_suffix(ctx)),
     )
     return out
 
@@ -2140,35 +2687,14 @@ def _kmi_symbol_list_violations_check(ctx, modules_staging_archive):
     if len(ctx.files.raw_kmi_symbol_list) > 1:
         fail("{}: raw_kmi_symbol_list must only provide at most one file".format(ctx.label))
 
-    # Skip for --kasan build as they are not valid GKI releasae configurations.
+    if _skip_build_checks(ctx, what = "Symbol list violations check"):
+        return None
+
+    # Skip for sanitizer build as they are not valid GKI releasae configurations.
     # Downstreams are expect to build kernel+modules+vendor modules locally
     # and can disable the runtime symbol protection with CONFIG_SIG_PROTECT=n
     # if required.
-    if ctx.attr._kasan[BuildSettingInfo].value:
-        return None
-
-    if ctx.attr._kasan_sw_tags[BuildSettingInfo].value:
-        return None
-
-    # Skip for --kcsan build as they are not valid GKI releasae configurations.
-    # Downstreams are expect to build kernel+modules+vendor modules locally
-    # and can disable the runtime symbol protection with CONFIG_SIG_PROTECT=n
-    # if required.
-    if ctx.attr._kcsan[BuildSettingInfo].value:
-        return None
-
-    # Skip for the --kgdb targets as they are not valid GKI release targets
-    if ctx.attr._kgdb[BuildSettingInfo].value:
-        # buildifier: disable=print
-        print("\nWARNING: {this_label}: Symbol list violations check \
-              IGNORED because --kgdb is set!".format(this_label = ctx.label))
-        return None
-
-    # Skip for --gcov builds.
-    if ctx.attr._gcov[BuildSettingInfo].value:
-        # buildifier: disable=print
-        print("\nWARNING: {this_label}: Attribute kmi_symbol_list_strict_mode\
-              IGNORED because --gcov is set!".format(this_label = ctx.label))
+    if ctx.attr.sanitizers[0] != "default":
         return None
 
     inputs = [
@@ -2215,7 +2741,7 @@ def _kmi_symbol_list_violations_check(ctx, modules_staging_archive):
         tools = depset(tools, transitive = transitive_tools),
         outputs = [out],
         command = command,
-        progress_message = "Checking for kmi_symbol_list_violations {}".format(_progress_message_suffix(ctx)),
+        progress_message = "Checking for kmi_symbol_list_violations{}".format(_progress_message_suffix(ctx)),
     )
 
     return out
@@ -2244,7 +2770,7 @@ def _repack_modules_staging_archive(
         return modules_staging_archive_self
 
     modules_staging_archive = ctx.actions.declare_file(
-        "{}_module_staging_archive/{}".format(ctx.label.name, MODULES_STAGING_ARCHIVE),
+        "{}/{}".format(ctx.label.name, MODULES_STAGING_ARCHIVE),
     )
 
     # Re-package module_staging_dir to also include the one from base_kernel.
@@ -2272,7 +2798,7 @@ def _repack_modules_staging_archive(
         out_archive = modules_staging_archive.path,
         all_module_basenames_file = all_module_basenames_file.path,
     )
-    debug.print_scripts(ctx, cmd, what = "repackage_module_staging_archive")
+    debug.print_scripts(ctx, cmd, what = "repackage_modules_staging_archive")
     ctx.actions.run_shell(
         mnemonic = "KernelBuildModuleStagingArchive",
         inputs = [
@@ -2282,7 +2808,57 @@ def _repack_modules_staging_archive(
         ],
         outputs = [modules_staging_archive],
         tools = hermetic_tools.deps,
-        progress_message = "Repackaging module_staging_archive {}".format(_progress_message_suffix(ctx)),
+        progress_message = "Repackaging modules_staging_archive{}".format(_progress_message_suffix(ctx)),
         command = cmd,
     )
     return modules_staging_archive
+
+# TODO(b/291918087): Merge into filegroup_decl.tar.gz to flatten the archive.
+def _create_module_scripts_archive(
+        ctx,
+        module_srcs):
+    """Create `{name}_module_scripts.tar.gz`
+
+    Args:
+        ctx: ctx
+        module_srcs: from `kernel_utils.filter_module_srcs`
+    """
+    if not ctx.attr.pack_module_env:
+        return None
+
+    hermetic_tools = hermetic_toolchain.get(ctx)
+    out = ctx.actions.declare_file("{name}/{name}{suffix}".format(
+        name = ctx.label.name,
+        suffix = MODULE_ENV_ARCHIVE_SUFFIX,
+    ))
+
+    tar_srcs = depset(transitive = [
+        module_srcs.module_scripts,
+        module_srcs.module_kconfig,
+    ])
+
+    cmd = hermetic_tools.setup + """
+        # Create archive of module_scripts/module_kconfig
+        tar cf {out} --dereference -T "$@"
+    """.format(
+        out = out.path,
+    )
+
+    args = ctx.actions.args()
+    args.use_param_file("%s", use_always = True)
+
+    # Uniquify for shorter script, and due to https://github.com/landley/toybox/issues/457
+    args.add_all(tar_srcs, uniquify = True)
+
+    ctx.actions.run_shell(
+        mnemonic = "KernelBuildModuleScriptsArchive",
+        inputs = depset(transitive = [
+            tar_srcs,
+        ]),
+        outputs = [out],
+        tools = hermetic_tools.deps,
+        command = cmd,
+        arguments = [args],
+        progress_message = "Archiving scripts/kconfig for ext module{}".format(_progress_message_suffix(ctx)),
+    )
+    return out

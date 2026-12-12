@@ -23,6 +23,7 @@ def _kgdb_config_settings_raw():
     """Attributes of rules that supports kgdb."""
     return {
         "_kgdb": "//build/kernel/kleaf:kgdb",
+        "_gdb": "//build/kernel/kleaf:gdb",
     }
 
 def _get_grab_gdb_scripts_step(ctx):
@@ -41,7 +42,7 @@ def _get_grab_gdb_scripts_step(ctx):
 
     outputs = []
     cmd = ""
-    if ctx.attr._kgdb[BuildSettingInfo].value:
+    if ctx.attr._kgdb[BuildSettingInfo].value or ctx.attr._gdb[BuildSettingInfo].value:
         kgdb = ctx.actions.declare_directory("{name}/gdb_scripts".format(name = ctx.label.name))
         outputs.append(kgdb)
         cmd = """
@@ -65,22 +66,24 @@ def _additional_make_goals(ctx):
     Args:
         ctx: ctx
     """
-    if ctx.attr._kgdb[BuildSettingInfo].value:
+    if ctx.attr._kgdb[BuildSettingInfo].value or ctx.attr._gdb[BuildSettingInfo].value:
         return ["scripts_gdb"]
     return []
 
-def _get_scripts_config_args(ctx):
+def _get_scripts_config_args_impl(_subrule_ctx, *, _kgdb, _gdb):
     """Returns arguments to `scripts/config` for --kgdb.
 
     Args:
-        ctx: ctx
+        _subrule_ctx: subrule_ctx
+        _kgdb: --kgdb
+        _gdb: --gdb
     Returns:
-        A struct, where `configs` is a list of arguments to `scripts/config`,
-        and `deps` is a list of input files.
+        a list of arguments to `scripts/config`
     """
-    configs = []
-    if ctx.attr._kgdb[BuildSettingInfo].value:
-        configs = [
+    if not _kgdb[BuildSettingInfo].value and not _gdb[BuildSettingInfo].value:
+        return []
+    if _kgdb[BuildSettingInfo].value:
+        return [
             _config.enable("GDB_SCRIPTS"),
             _config.enable("KGDB"),
             _config.enable("KGDB_KDB"),
@@ -91,10 +94,19 @@ def _get_scripts_config_args(ctx):
             _config.disable("WATCHDOG"),
             _config.enable_if("KGDB_LOW_LEVEL_TRAP", condition = "X86"),
         ]
-    return struct(
-        configs = configs,
-        deps = [],
-    )
+
+    # --gdb is enabled.
+    return [
+        _config.enable("GDB_SCRIPTS"),
+    ]
+
+_get_scripts_config_args = subrule(
+    implementation = _get_scripts_config_args_impl,
+    attrs = {
+        key: attr.label(default = value)
+        for key, value in _kgdb_config_settings_raw().items()
+    },
+)
 
 kgdb = struct(
     get_grab_gdb_scripts_step = _get_grab_gdb_scripts_step,

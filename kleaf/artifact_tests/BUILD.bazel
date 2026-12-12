@@ -13,6 +13,7 @@
 # limitations under the License.
 
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
+load("@rules_python//python:defs.bzl", "py_binary")
 
 exports_files([
     "build.config.modules",
@@ -24,12 +25,12 @@ bzl_library(
     srcs = [
         "device_modules_test.bzl",
         "kernel_test.bzl",
-        "py_test_hack.bzl",
     ],
     visibility = ["//build/kernel/kleaf:__subpackages__"],
     deps = [
         "//build/kernel/kleaf/impl",
         "//build/kernel/kleaf/tests:empty_test",
+        "//build/kernel/kleaf/tests:hermetic_test",
         "@bazel_skylib//rules:write_file",
     ],
 )
@@ -84,7 +85,7 @@ py_binary(
     name = "initramfs_modules_lists_test",
     srcs = ["initramfs_modules_lists_test.py"],
     python_version = "PY3",
-    # All packages that uses kernel_module must be able to see this.
+    # All packages that use kenrel_module must be able to see this.
     visibility = ["//visibility:public"],
     deps = [
         "@io_abseil_py//absl/testing:absltest",

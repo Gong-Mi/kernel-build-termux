@@ -14,18 +14,17 @@
 
 """Rules to enable ABI monitoring."""
 
-load("//build/kernel/kleaf:update_source_file.bzl", "update_source_file")
 load("//build/kernel/kleaf:fail.bzl", "fail_rule")
-load(":abi/abi_stgdiff.bzl", "stgdiff")
+load("//build/kernel/kleaf:update_source_file.bzl", "update_source_file")
 load(":abi/abi_dump.bzl", "abi_dump")
-load(":abi/extracted_symbols.bzl", "extracted_symbols")
+load(":abi/abi_stgdiff.bzl", "stgdiff")
+load(":abi/abi_transitions.bzl", "abi_common_attrs", "with_vmlinux_transition")
 load(":abi/abi_update.bzl", "abi_update")
+load(":abi/extracted_symbols.bzl", "extracted_symbols")
 load(":abi/get_src_kmi_symbol_list.bzl", "get_src_kmi_symbol_list")
-load(":abi/protected_exports.bzl", "protected_exports")
-load(":abi/get_src_protected_exports_files.bzl", "get_src_protected_exports_list", "get_src_protected_modules_list")
-load(":abi/abi_transitions.bzl", "with_vmlinux_transition")
 load(":common_providers.bzl", "KernelBuildAbiInfo")
-load(":hermetic_exec.bzl", "hermetic_exec")
+load(":diff.bzl", "diff")
+load(":empty_binary.bzl", "empty_binary")
 load(":kernel_build.bzl", "kernel_build")
 
 visibility("//build/kernel/kleaf/...")
@@ -43,7 +42,7 @@ kmi_symbol_checks = rule(
         "_allowlist_function_transition": attr.label(
             default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
         ),
-    },
+    } | abi_common_attrs(),
     cfg = with_vmlinux_transition,
 )
 
@@ -58,6 +57,7 @@ def kernel_abi(
         unstripped_modules_archive = None,
         kmi_symbol_list_add_only = None,
         kernel_modules_exclude_list = None,
+        enable_add_vmlinux = None,
         **kwargs):
     """Declare multiple targets to support ABI monitoring.
 
@@ -75,13 +75,6 @@ def kernel_abi(
         kernel_build = ":kernel_aarch64",
         ...
     )
-    _dist_targets = ["kernel_aarch64", ...]
-    copy_to_dist_dir(name = "kernel_aarch64_dist", data = _dist_targets)
-    kernel_abi_dist(
-        name = "kernel_aarch64_abi_dist",
-        kernel_abi = "kernel_aarch64_abi",
-        data = _dist_targets,
-    )
     ```
 
     The `kernel_abi` invocation above defines the following targets:
@@ -96,14 +89,15 @@ def kernel_abi(
     In addition, the following targets are defined if `define_abi_targets = True`:
     - `kernel_aarch64_abi_update_symbol_list`
       - Running this target updates `kmi_symbol_list`.
-    - `kernel_aarch64_abi_update_protected_exports`
-      - Running this target updates `protected_exports_list`.
     - `kernel_aarch64_abi_update`
       - Running this target updates `abi_definition`.
     - `kernel_aarch64_abi_dump`
       - Building this target extracts the ABI.
       - Include this target in a [`kernel_abi_dist`](#kernel_abi_dist)
         target to copy ABI dump to `--dist-dir`.
+
+    To create a distribution, see
+    [`kernel_abi_wrapped_dist`](#kernel_abi_wrapped_dist).
 
     See build/kernel/kleaf/abi.md for a conversion chart from `build_abi.sh`
     commands to Bazel commands.
@@ -145,6 +139,10 @@ def kernel_abi(
         property is intended to prevent unintentional shrinkage of a stable ABI.
 
         This should be set to `True` if `KMI_SYMBOL_LIST_ADD_ONLY=1`.
+      enable_add_vmlinux: If unspecified or `None`, it is `True` by default.
+        If `True`, enable the `kernel_build_add_vmlinux`
+        [transition](https://bazel.build/extending/config#user-defined-transitions) from all targets
+        instantiated by this macro (e.g. produced by abi_dump, extracted_symbols, etc).
       **kwargs: Additional attributes to the internal rule, e.g.
         [`visibility`](https://docs.bazel.build/versions/main/visibility.html).
         See complete list
@@ -168,6 +166,7 @@ def kernel_abi(
         name = name + "_dump",
         kernel_build = kernel_build,
         kernel_modules = kernel_modules,
+        enable_add_vmlinux = enable_add_vmlinux,
         **private_kwargs
     )
 
@@ -188,6 +187,7 @@ def kernel_abi(
             kmi_enforced = kmi_enforced,
             abi_dump_target = name + "_dump",
             kernel_modules_exclude_list = kernel_modules_exclude_list,
+            enable_add_vmlinux = enable_add_vmlinux,
             **kwargs
         )
 
@@ -216,14 +216,12 @@ def _not_define_abi_targets(
     )
 
     # For kernel_abi_dist to use when define_abi_targets is not set.
-    hermetic_exec(
+    empty_binary(
         name = name + "_diff_executable",
-        script = "",
         **private_kwargs
     )
-    hermetic_exec(
+    empty_binary(
         name = name + "_diff_executable_xml",
-        script = "",
         **private_kwargs
     )
 
@@ -245,6 +243,7 @@ def _define_abi_targets(
         kmi_enforced,
         abi_dump_target,
         kernel_modules_exclude_list,
+        enable_add_vmlinux,
         **kwargs):
     """Helper to `_define_other_targets` when `define_abi_targets = True.`
 
@@ -270,6 +269,7 @@ def _define_abi_targets(
     kmi_symbol_checks(
         name = name + "_kmi_symbol_checks",
         kernel_build = kernel_build,
+        enable_add_vmlinux = enable_add_vmlinux,
         **private_kwargs
     )
 
@@ -282,36 +282,15 @@ def _define_abi_targets(
         src = name + "_src_kmi_symbol_list",
         kmi_symbol_list_add_only = kmi_symbol_list_add_only,
         kernel_modules_exclude_list = kernel_modules_exclude_list,
+        enable_add_vmlinux = enable_add_vmlinux,
         **private_kwargs
     )
+
+    # Sync with kleaf/bazel.py
     update_source_file(
         name = name + "_update_symbol_list",
         src = name + "_extracted_symbols",
         dst = name + "_src_kmi_symbol_list",
-        **private_kwargs
-    )
-
-    # Protected Exports
-    get_src_protected_exports_list(
-        name = name + "_src_protected_exports_list",
-        kernel_build = kernel_build,
-        **private_kwargs
-    )
-    get_src_protected_modules_list(
-        name = name + "_src_protected_modules_list",
-        kernel_build = kernel_build,
-        **private_kwargs
-    )
-    protected_exports(
-        name = name + "_protected_exports",
-        kernel_build = kernel_build,
-        protected_modules_list_file = name + "_src_protected_modules_list",
-        **private_kwargs
-    )
-    update_source_file(
-        name = name + "_update_protected_exports",
-        src = name + "_protected_exports",
-        dst = name + "_src_protected_exports_list",
         **private_kwargs
     )
 
@@ -320,9 +299,8 @@ def _define_abi_targets(
         abi_definition_stg = abi_definition_stg,
         kmi_enforced = kmi_enforced,
         kmi_symbol_list = name + "_src_kmi_symbol_list",
-        protected_exports_list = name + "_src_protected_exports_list",
         kmi_symbol_checks = name + "_kmi_symbol_checks",
-        **private_kwargs
+        **kwargs
     )
 
     native.filegroup(
@@ -336,7 +314,6 @@ def _define_abi_definition_targets(
         abi_definition_stg,
         kmi_enforced,
         kmi_symbol_list,
-        protected_exports_list,
         kmi_symbol_checks,
         **kwargs):
     """Helper to `_define_abi_targets`.
@@ -346,14 +323,17 @@ def _define_abi_definition_targets(
     Defines `{name}_diff_executable`.
     """
 
+    private_kwargs = kwargs | {
+        "visibility": ["//visibility:private"],
+    }
+
     default_outputs = []
 
     if not abi_definition_stg:
         # For kernel_abi_dist to use when abi_definition is empty.
-        hermetic_exec(
+        empty_binary(
             name = name + "_diff_executable",
-            script = "",
-            **kwargs
+            **private_kwargs
         )
         default_outputs.append(name + "_diff_executable")
 
@@ -363,19 +343,21 @@ def _define_abi_definition_targets(
                           name,
                       ) +
                       "See kleaf/docs/abi.md for more information.",
+            **kwargs
         )
     else:
         native.filegroup(
             name = name + "_out_file",
             srcs = [name + "_dump"],
             output_group = "abi_out_file",
-            **kwargs
+            **private_kwargs
         )
         stgdiff(
             name = name + "_diff",
             baseline = abi_definition_stg,
             new = name + "_out_file",
             kmi_enforced = kmi_enforced,
+            **kwargs
         )
         default_outputs.append(name + "_diff")
 
@@ -384,59 +366,42 @@ def _define_abi_definition_targets(
             name = name + "_diff_executable",
             srcs = [name + "_diff"],
             output_group = "executable",
-            **kwargs
+            **private_kwargs
         )
 
         native.filegroup(
             name = name + "_diff_git_message",
             srcs = [name + "_diff"],
             output_group = "git_message",
-            **kwargs
+            **private_kwargs
+        )
+
+        diff(
+            name = name + "_diff_symbol_list",
+            file1 = name + "_extracted_symbols",
+            file2 = kmi_symbol_list,
+            failure_message = """\
+symbol list must be updated before updating ABI definition.
+    To update, execute
+        tools/bazel run {}
+    To discover additional files to be updated, execute
+        tools/bazel run -k {}""".format(
+                native.package_relative_label(name + "_update_symbol_list"),
+                native.package_relative_label(name + "_update"),
+            ),
+            **private_kwargs
         )
 
         update_source_file(
-            name = name + "_update_definition",
+            name = name + "_nodiff_update",
             src = name + "_out_file",
             dst = abi_definition_stg,
-            **kwargs
-        )
-
-        hermetic_exec(
-            name = name + "_nodiff_update",
-            data = [
-                name + "_extracted_symbols",
-                name + "_protected_exports",
-                name + "_update_definition",
-                kmi_symbol_list,
-                protected_exports_list,
-                # This is unused in the script, but placed here just to ensure
-                # the checks are executed.
+            deps = [
+                name + "_diff_symbol_list",
+                # Ensure KMI checks are executed before updating ABI.
                 kmi_symbol_checks,
             ],
-            script = """
-                # Ensure that symbol list is updated
-                if ! diff -q $(rootpath {src_symbol_list}) $(rootpath {dst_symbol_list}); then
-                    echo "ERROR: symbol list must be updated before updating ABI definition."
-                    echo " To update, execute 'tools/bazel run {update_symbol_list_label}'." >&2
-                    exit 1
-                fi
-                # Ensure that protected exports list is updated
-                if ! diff -q $(rootpath {src_protected_exports_list}) $(rootpath {dst_protected_exports_list}); then
-                echo "ERROR: protected exports list must be updated before updating ABI definition. To update, execute 'tools/bazel run {update_protected_exports_label}'." >&2
-                    exit 1
-                fi
-                # Update abi_definition
-                $(rootpath {update_definition})
-                """.format(
-                src_protected_exports_list = name + "_protected_exports",
-                dst_protected_exports_list = protected_exports_list,
-                src_symbol_list = name + "_extracted_symbols",
-                dst_symbol_list = kmi_symbol_list,
-                update_protected_exports_label = native.package_relative_label(name + "_update_protected_exports"),
-                update_symbol_list_label = native.package_relative_label(name + "_update_symbol_list"),
-                update_definition = name + "_update_definition",
-            ),
-            **kwargs
+            **private_kwargs
         )
 
         abi_update(
@@ -445,6 +410,7 @@ def _define_abi_definition_targets(
             git_message = name + "_diff_git_message",
             diff = name + "_diff_executable",
             nodiff_update = name + "_nodiff_update",
+            **kwargs
         )
 
     return default_outputs

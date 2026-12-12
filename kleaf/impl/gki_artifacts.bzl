@@ -16,11 +16,13 @@
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@bazel_skylib//lib:shell.bzl", "shell")
-load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load(":common_providers.bzl", "KernelBuildUnameInfo")
 load(":constants.bzl", "GKI_ARTIFACTS_AARCH64_OUTS")
+load(":gcov_utils.bzl", "gcov_attrs", "is_gcov_enabled")
 load(":hermetic_toolchain.bzl", "hermetic_toolchain")
 load(":utils.bzl", "utils")
+
+visibility("//build/kernel/kleaf/...")
 
 def _gki_artifacts_impl(ctx):
     hermetic_tools = hermetic_toolchain.get(ctx)
@@ -77,7 +79,7 @@ def _gki_artifacts_impl(ctx):
     # b/283225390: boot images with --gcov may overflow the boot image size
     #   check when adding AVB hash footer.
     skip_avb_cmd = ""
-    if ctx.attr._gcov[BuildSettingInfo].value:
+    if is_gcov_enabled(ctx):
         skip_avb_cmd = """
             export BUILD_GKI_BOOT_SKIP_AVB=1
         """
@@ -130,7 +132,7 @@ def _gki_artifacts_impl(ctx):
         outputs = outs,
         tools = depset(tools, transitive = transitive_tools),
         mnemonic = "GkiArtifacts",
-        progress_message = "Building GKI artifacts {}".format(ctx.label),
+        progress_message = "Building GKI artifacts %{label}",
     )
 
     return [
@@ -147,7 +149,7 @@ gki_artifacts = rule(
     attrs = {
         "kernel_build": attr.label(
             providers = [KernelBuildUnameInfo],
-            doc = "The [`kernel_build`](#kernel_build) that provides all `Image` and `Image.*`.",
+            doc = "The [`kernel_build`](kernel.md#kernel_build) that provides all `Image` and `Image.*`.",
         ),
         "mkbootimg": attr.label(
             allow_single_file = True,
@@ -183,9 +185,8 @@ For example:
             default = Label("//build/kernel:build_utils"),
             cfg = "exec",
         ),
-        "_gcov": attr.label(default = "//build/kernel/kleaf:gcov"),
         "_testkey": attr.label(default = "//tools/mkbootimg:gki/testdata/testkey_rsa4096.pem", allow_single_file = True),
-    },
+    } | gcov_attrs(),
     toolchains = [hermetic_toolchain.type],
 )
 
@@ -215,8 +216,7 @@ def _gki_artifacts_prebuilts_impl(ctx):
 
         # The result of ctx.actions.declare_directory(ctx.label.name).path without declaring it
         ruledir = paths.join(
-            ctx.bin_dir.path,
-            paths.dirname(ctx.build_file_path),
+            utils.package_bin_dir(ctx),
             ctx.attr.name,
         )
 
@@ -237,7 +237,7 @@ def _gki_artifacts_prebuilts_impl(ctx):
             outputs = missing_outs.values(),
             tools = depset([ctx.executable._search_and_cp_output], transitive = [hermetic_tools.deps]),
             command = cmd,
-            progress_message = "Extracting prebuilt boot-img.tar.gz {}".format(ctx.label),
+            progress_message = "Extracting prebuilt boot-img.tar.gz %{label}",
             mnemonic = "GkiArtifactsPrebuiltsExtract",
         )
 

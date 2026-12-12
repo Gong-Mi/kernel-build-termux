@@ -17,14 +17,17 @@
 load(
     ":common_providers.bzl",
     "CompileCommandsInfo",
+    "DdkHeadersInfo",
+    "DdkLibraryInfo",
     "GcovInfo",
     "KernelCmdsInfo",
     "KernelModuleInfo",
     "KernelModuleSetupInfo",
     "KernelUnstrippedModulesInfo",
+    "ModuleSymversFileInfo",
     "ModuleSymversInfo",
 )
-load(":ddk/ddk_headers.bzl", "DdkHeadersInfo", "ddk_headers_common_impl")
+load(":ddk/ddk_headers.bzl", "ddk_headers_common_impl")
 load(":gcov_utils.bzl", "gcov_attrs", "get_merge_gcno_step")
 load(":utils.bzl", "kernel_utils")
 
@@ -70,7 +73,7 @@ def _kernel_module_group_impl(ctx):
         ctx.label,
     )
     kernel_module_info = KernelModuleInfo(
-        kernel_build_infos = targets[0][KernelModuleInfo].kernel_build_infos,
+        kernel_build_infos = kernel_utils.get_kernel_build_infos(targets),
         modules_staging_dws_depset = depset(transitive = [
             target[KernelModuleInfo].modules_staging_dws_depset
             for target in targets
@@ -89,6 +92,10 @@ def _kernel_module_group_impl(ctx):
             transitive = [target[KernelModuleInfo].modules_order for target in targets],
             order = "postorder",
         ),
+        transitive_files = depset(transitive = [
+            target[KernelModuleInfo].transitive_files
+            for target in targets
+        ]),
     )
 
     unstripped_modules_info = KernelUnstrippedModulesInfo(
@@ -101,6 +108,13 @@ def _kernel_module_group_impl(ctx):
     module_symvers_info = ModuleSymversInfo(
         restore_paths = depset(transitive = [
             target[ModuleSymversInfo].restore_paths
+            for target in targets
+        ]),
+    )
+
+    module_symvers_file_info = ModuleSymversFileInfo(
+        module_symvers = depset(transitive = [
+            target[ModuleSymversFileInfo].module_symvers
             for target in targets
         ]),
     )
@@ -121,6 +135,13 @@ def _kernel_module_group_impl(ctx):
         ]),
     )
 
+    ddk_library_info = DdkLibraryInfo(
+        files = depset(transitive = [
+            target[DdkLibraryInfo].files
+            for target in targets
+        ]),
+    )
+
     # Sync list of infos with kernel_module / ddk_module.
     return [
         default_info,
@@ -128,17 +149,17 @@ def _kernel_module_group_impl(ctx):
         kernel_module_info,
         unstripped_modules_info,
         module_symvers_info,
+        module_symvers_file_info,
         ddk_headers_info,
         cmds_info,
         compile_commands_info,
         gcov_info,
+        ddk_library_info,
     ]
 
 kernel_module_group = rule(
     implementation = _kernel_module_group_impl,
     doc = """Like filegroup but for [`kernel_module`](#kernel_module)s or [`ddk_module`](#ddk_module)s.
-
-Unlike filegroup, `srcs` must not be empty.
 
 Example:
 
@@ -159,7 +180,7 @@ ddk_module(
 )
 
 # my_subsystem is the public target that the device should depend on.
-ddk_module_group(
+kernel_module_group(
     name = "my_subsystem",
     srcs = [":a", ":b"],
     visibility = ["//package/my_device:__subpackages__"],
@@ -177,8 +198,9 @@ kernel_modules_install(
     attrs = {
         "srcs": attr.label_list(
             doc = "List of [`kernel_module`](#kernel_module)s or [`ddk_module`](#ddk_module)s.",
-            mandatory = True,
             providers = [
+                CompileCommandsInfo,
+                DdkLibraryInfo,
                 DdkHeadersInfo,
                 DefaultInfo,
                 GcovInfo,

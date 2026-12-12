@@ -28,7 +28,14 @@ def ddk_submodule(
         includes = None,
         local_defines = None,
         copts = None,
+        removed_copts = None,
+        asopts = None,
+        linkopts = None,
         conditional_srcs = None,
+        crate_root = None,
+        autofdo_profile = None,
+        debug_info_for_profiling = None,
+        gcov = None,
         **kwargs):
     """Declares a DDK (Driver Development Kit) submodule.
 
@@ -65,6 +72,10 @@ def ddk_submodule(
     `linux_includes` must be specified in the top-level `ddk_module`; see
     [`ddk_module.linux_includes`](#ddk_module-linux_includes).
 
+    `ddk_submodule` should avoid depending on `ddk_headers` that has
+    `linux_includes`. See the Submodules section in [`ddk_module`](#ddk_module)
+    for best practices.
+
     **Ordering of `includes`**
 
     See [`ddk_module`](#ddk_module).
@@ -95,6 +106,7 @@ def ddk_submodule(
         name: See [`ddk_module.name`](#ddk_module-name).
         srcs: See [`ddk_module.srcs`](#ddk_module-srcs).
         conditional_srcs: See [`ddk_module.conditional_srcs`](#ddk_module-conditional_srcs).
+        crate_root: See [`ddk_module.crate_root`](#ddk_module-crate_root).
         out: See [`ddk_module.out`](#ddk_module-out).
         hdrs: See [`ddk_module.hdrs`](#ddk_module-hdrs).
 
@@ -151,6 +163,39 @@ def ddk_submodule(
 
             These are not exported to downstream targets that depends on the
             `ddk_module` that includes the current target.
+        removed_copts: See [`ddk_module.removed_copts`](#ddk_module-removed_copts).
+
+            These are only effective in the current submodule, not other submodules declared in the
+            same [`ddk_module.deps`](#ddk_module-deps).
+
+            These are not exported to downstream targets that depends on the
+            `ddk_module` that includes the current target.
+        asopts: See [`ddk_module.asopts`](#ddk_module-asopts).
+
+            These are only effective in the current submodule, not other submodules declared in the
+            same [`ddk_module.deps`](#ddk_module-deps).
+
+            These are not exported to downstream targets that depends on the
+            `ddk_module` that includes the current target.
+        linkopts: See [`ddk_module.linkopts`](#ddk_module-linkopts).
+
+            These are only effective in the current submodule, not other submodules declared in the
+            same [`ddk_module.deps`](#ddk_module-deps).
+
+            These are not exported to downstream targets that depends on the
+            `ddk_module` that includes the current target.
+        autofdo_profile: See [`ddk_module.autofdo_profile`](#ddk_module-autofdo_profile).
+
+            These are only effective in the current submodule, not other submodules declared in the
+            same [`ddk_module.deps`](#ddk_module-deps).
+        debug_info_for_profiling: See [`ddk_module.debug_info_for_profiling`](#ddk_module-debug_info_for_profiling).
+
+            These are only effective in the current submodule, not other submodules declared in the
+            same [`ddk_module.deps`](#ddk_module-deps).
+        gcov: See [`ddk_module.gcov`](#ddk_module-gcov).
+
+            These are only effective in the current submodule, not other submodules declared in the
+            same [`ddk_module.deps`](#ddk_module-deps).
         **kwargs: Additional attributes to the internal rule, e.g.
           [`visibility`](https://docs.bazel.build/versions/main/visibility.html).
           See complete list
@@ -169,12 +214,21 @@ def ddk_submodule(
     makefiles(
         name = name,
         module_srcs = (srcs or []) + flattened_conditional_srcs,
+        module_crate_root = crate_root,
         module_hdrs = hdrs,
         module_includes = includes,
         module_out = out,
         module_deps = deps,
         module_local_defines = local_defines,
         module_copts = copts,
+        module_removed_copts = removed_copts,
+        module_asopts = asopts,
+        module_linkopts = linkopts,
+        module_autofdo_profile = autofdo_profile,
+        module_debug_info_for_profiling = debug_info_for_profiling,
+        module_gcov = gcov,
+        target_type = "submodule",
         top_level_makefile = False,
+        kbuild_has_linux_include = False,
         **kwargs
     )

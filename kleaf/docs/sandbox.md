@@ -1,5 +1,7 @@
 # Sandboxing
 
+[TOC]
+
 ## TL;DR
 
 To reduce sandboxes and boost build time, build with `--config=local`.
@@ -7,7 +9,7 @@ To reduce sandboxes and boost build time, build with `--config=local`.
 Example:
 
 ```shell
-$ tools/bazel run --config=local //common:kernel_aarch64 -- --dist_dir=out/dist
+$ tools/bazel run --config=local //common:kernel_aarch64 -- --destdir=out/dist
 ```
 
 Or add to `user.bazelrc`:
@@ -31,8 +33,7 @@ without the sandbox when `--config=local`. The exact list of types of actions
 are an implementation detail. If other types of actions were executed without
 the sandbox, they might interfere with each other when executed in parallel.
 
-When building with `--config=local`, `$OUT_DIR` is cached. This is approximately
-equivalent to building with `SKIP_MRPROPER=1 build/build.sh`.
+When building with `--config=local`, `$OUT_DIR` is cached.
 
 To clean the cache, run
 
@@ -119,6 +120,7 @@ Sample output snippet:
   "@//build/kernel/kleaf/impl:preserve_cmd": false,
   "@//build/kernel/kleaf/impl:force_disable_trim": false,
   "@//build/kernel/kleaf:gcov": false,
+  "@//build/kernel/kleaf:kcov": false,
   "@//build/kernel/kleaf:kasan": true,
   "@//build/kernel/kleaf:kbuild_symtypes": false,
   "@//build/kernel/kleaf:kmi_symbol_list_strict_mode": true,

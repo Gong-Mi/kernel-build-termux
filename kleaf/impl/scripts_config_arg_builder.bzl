@@ -31,7 +31,7 @@ def _set_val(config, value):
 def _do_action_if(config, condition, action):
     """Returns an argument to `scripts/config` that does `action` to the config if the conditional config is enabled."""
     return """$(
-        if [[ "$(${{KERNEL_DIR}}/scripts/config --file ${{OUT_DIR}}/.config --state {condition})" == "y" ]]; then
+        if [[ "$(bash "${{KERNEL_DIR}}/scripts/config" --file "${{OUT_DIR}}/.config" --state {condition})" == "y" ]]; then
             echo "--{action} {config}"
         fi
     )""".format(config = config, condition = condition, action = action)

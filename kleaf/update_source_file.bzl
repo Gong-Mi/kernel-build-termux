@@ -22,7 +22,7 @@ def _update_source_file_impl(ctx):
     # --no-perms because generated files usually have exec bit set, which
     # we don't want in source files.
     hermetic_tools = hermetic_toolchain.get(ctx)
-    script = hermetic_tools.run_setup + """
+    script = hermetic_tools.setup + """
         rsync --copy-links --no-perms --times {src} $(readlink -m {dst})
     """.format(
         src = ctx.file.src.short_path,
@@ -38,13 +38,24 @@ def _update_source_file_impl(ctx):
         ctx.file.src,
         ctx.file.dst,
     ]
-    return [DefaultInfo(runfiles = ctx.runfiles(files = runfiles, transitive_files = hermetic_tools.deps))]
+    return [DefaultInfo(runfiles = ctx.runfiles(
+        files = runfiles,
+        transitive_files = depset(
+            transitive = [hermetic_tools.deps] + [target.files for target in ctx.attr.deps],
+        ),
+    ))]
 
 update_source_file = rule(
     implementation = _update_source_file_impl,
     attrs = {
         "src": attr.label(allow_single_file = True),
         "dst": attr.label(allow_single_file = True),
+        "deps": attr.label_list(
+            allow_files = True,
+            doc = """Additional files to depend on. You may add targets here to ensure these targets
+                are built before updating the source file. This can be useful if you want to
+                exercise additional checks.""",
+        ),
     },
     executable = True,
     toolchains = [hermetic_toolchain.type],

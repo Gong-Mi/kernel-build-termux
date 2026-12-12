@@ -15,6 +15,8 @@
 A rule that runs depmod in the module installation directory.
 """
 
+load("@bazel_skylib//lib:new_sets.bzl", "sets")
+load("@bazel_skylib//lib:paths.bzl", "paths")
 load("//build/kernel/kleaf:directory_with_structure.bzl", dws = "directory_with_structure")
 load(
     ":common_providers.bzl",
@@ -22,9 +24,9 @@ load(
     "KernelBuildExtModuleInfo",
     "KernelBuildInfo",
     "KernelCmdsInfo",
-    "KernelEnvAndOutputsInfo",
     "KernelImagesInfo",
     "KernelModuleInfo",
+    "KernelSerializedEnvInfo",
 )
 load(":debug.bzl", "debug")
 load(":gcov_utils.bzl", "gcov_attrs", "get_merge_gcno_step")
@@ -36,12 +38,21 @@ load(
 
 visibility("//build/kernel/kleaf/...")
 
+# To avoid being abused, output is limited to modules.* files
+_OUT_ALLOWLIST = [
+    "modules.dep",
+    "modules.alias",
+    "modules.builtin",
+    "modules.symbols",
+    "modules.softdep",
+]
+
 def _kernel_modules_install_impl(ctx):
     kernel_build_infos = None
     if ctx.attr.kernel_build:
         kernel_build_infos = kernel_utils.create_kernel_module_kernel_build_info(ctx.attr.kernel_build)
-    elif ctx.attr.kernel_modules:
-        kernel_build_infos = ctx.attr.kernel_modules[0][KernelModuleInfo].kernel_build_infos
+    else:
+        kernel_build_infos = kernel_utils.get_kernel_build_infos(ctx.attr.kernel_modules)
 
     if not kernel_build_infos:
         fail("No `kernel_build` or `kernel_modules` provided.")
@@ -54,6 +65,9 @@ def _kernel_modules_install_impl(ctx):
 
     # A list of declared files for outputs of kernel_module rules
     external_modules = []
+
+    # A list of additional files other than kernel modules.
+    outs = []
 
     # TODO(b/256688440): Avoid depset[directory_with_structure] to_list
     modules_staging_dws_depset = depset(transitive = [
@@ -78,21 +92,56 @@ def _kernel_modules_install_impl(ctx):
         declared_file = ctx.actions.declare_file("{}/{}".format(ctx.label.name, module_file.basename))
         external_modules.append(declared_file)
 
+    if ctx.attr.check_dependencies:
+        # In a regular kernel build for a single device, this is usually expanded ONCE in the
+        # analysis phase with some hundreds of elements, because there are usually one
+        # kernel_modules_install per device. Hence, a depset expansion is acceptable.
+        # Hypothetically, it wouldn't scale if we are building hundreds of devices at once, but we
+        # aren't doing that.
+        transitive_module_files = depset(transitive = [
+            kernel_module[KernelModuleInfo].transitive_files
+            for kernel_module in ctx.attr.kernel_modules
+        ]).to_list()
+
+        # Check that all expected .ko files are installed
+        missing_files = sets.to_list(sets.difference(
+            sets.make([f for f in transitive_module_files if f.extension == "ko"]),
+            sets.make([f for f in module_files if f.extension == "ko"]),
+        ))
+
+        if missing_files:
+            msg = "\nERROR: The following modules are dependencies but are not installed:\n"
+            for f in missing_files:
+                msg += "  {}\n".format(f.path)
+            fail(msg)
+
+    for out in ctx.attr.outs:
+        if out not in _OUT_ALLOWLIST:
+            fail(
+                """{}: {} is not allowed in outs.
+                Please refer to the list of allowed files {}""".format(
+                    ctx.label,
+                    out,
+                    _OUT_ALLOWLIST,
+                ),
+            )
+        out_file = ctx.actions.declare_file("{}/{}".format(ctx.label.name, out))
+        outs.append(out_file)
+
     transitive_inputs = [
-        kernel_build_infos.ext_module_info.module_scripts,
-        kernel_build_infos.ext_module_info.modules_install_env_and_outputs_info.inputs,
+        kernel_build_infos.ext_module_info.modinst_env.inputs,
     ]
 
     tools = [
         ctx.executable._check_duplicated_files_in_archives,
         ctx.executable._search_and_cp_output,
     ]
-    transitive_tools = [kernel_build_infos.ext_module_info.modules_install_env_and_outputs_info.tools]
+    transitive_tools = [kernel_build_infos.ext_module_info.modinst_env.tools]
 
     modules_staging_dws = dws.make(ctx, "{}/staging".format(ctx.label.name))
 
-    command = kernel_build_infos.ext_module_info.modules_install_env_and_outputs_info.get_setup_script(
-        data = kernel_build_infos.ext_module_info.modules_install_env_and_outputs_info.data,
+    command = kernel_utils.setup_serialized_env_cmd(
+        serialized_env_info = kernel_build_infos.ext_module_info.modinst_env,
         restore_out_dir_cmd = utils.get_check_sandbox_cmd(),
     )
     command += """
@@ -134,14 +183,11 @@ def _kernel_modules_install_impl(ctx):
              # Run depmod
                (
                  cd ${{OUT_DIR}} # for System.map when mixed_build_prefix is not set
-                 INSTALL_MOD_PATH=${{real_modules_staging_dir}} ${{ROOT_DIR}}/${{KERNEL_DIR}}/scripts/depmod.sh depmod ${{kernelrelease}} ${{mixed_build_prefix}}
+                 depmod -ae -F "${{mixed_build_prefix}}System.map" -b "${{real_modules_staging_dir}}" ${{kernelrelease}}
                )
              # Remove symlinks that are dead outside of the sandbox
                (
-                 symlink="$(ls {modules_staging_dir}/lib/modules/*/source)"
-                 if [[ -n "$symlink" ]] && [[ -L "$symlink" ]]; then rm "$symlink"; fi
-                 symlink="$(ls {modules_staging_dir}/lib/modules/*/build)"
-                 if [[ -n "$symlink" ]] && [[ -L "$symlink" ]]; then rm "$symlink"; fi
+                 find "{modules_staging_dir}/lib/modules/" -maxdepth 2 -mindepth 2 \\( -name source -o -name build \\) -type l -delete > /dev/null
                )
     """.format(
         modules_staging_archives = " ".join(
@@ -164,12 +210,23 @@ def _kernel_modules_install_impl(ctx):
             search_and_cp_output = ctx.executable._search_and_cp_output.path,
         )
 
+    command += """
+        # Move additional files to declared output location
+        for out in {outs}; do
+            cp -pL {modules_staging_dir}/lib/modules/*/${{out}} {outdir}
+        done
+    """.format(
+        modules_staging_dir = modules_staging_dws.directory.path,
+        outdir = paths.join(utils.package_bin_dir(ctx), ctx.attr.name),
+        outs = " ".join(ctx.attr.outs),
+    )
+
     command += dws.record(modules_staging_dws)
 
     # --gcov related step
     merge_gcno_step = get_merge_gcno_step(ctx, ctx.attr.kernel_modules)
     inputs += merge_gcno_step.inputs
-    gcov_outs = merge_gcno_step.outputs
+    outs += merge_gcno_step.outputs
     tools += merge_gcno_step.tools
     command += merge_gcno_step.cmd
 
@@ -178,9 +235,9 @@ def _kernel_modules_install_impl(ctx):
         mnemonic = "KernelModulesInstall",
         inputs = depset(inputs, transitive = transitive_inputs),
         tools = depset(tools, transitive = transitive_tools),
-        outputs = external_modules + dws.files(modules_staging_dws) + gcov_outs,
+        outputs = external_modules + dws.files(modules_staging_dws) + outs,
         command = command,
-        progress_message = "Running depmod {}".format(ctx.label),
+        progress_message = "Running depmod %{label}",
     )
 
     # Only analyze headers on external modules.
@@ -194,7 +251,7 @@ def _kernel_modules_install_impl(ctx):
     )
 
     return [
-        DefaultInfo(files = depset(external_modules + gcov_outs)),
+        DefaultInfo(files = depset(external_modules + outs)),
         KernelModuleInfo(
             kernel_build_infos = kernel_build_infos,
             modules_staging_dws_depset = depset([modules_staging_dws]),
@@ -219,7 +276,8 @@ kernel_modules_install = rule(
     implementation = _kernel_modules_install_impl,
     doc = """Generates a rule that runs depmod in the module installation directory.
 
-When including this rule to the `data` attribute of a `copy_to_dist_dir` rule,
+When including this rule to the `srcs` attribute of a `pkg_files` rule that is
+included in a `pkg_install` rule,
 all external kernel modules specified in `kernel_modules` are included in
 distribution.  This excludes `module_outs` in `kernel_build` to avoid conflicts.
 
@@ -236,12 +294,16 @@ kernel_build(
     outs = ["vmlinux"],
     module_outs = ["core_module.ko"],
 )
-copy_to_dist_dir(
-    name = "foo_dist",
-    data = [
+pkg_files(
+    name = "foo_dist_files",
+    srcs = [
         ":foo",                      # Includes core_module.ko and vmlinux
         ":foo_modules_install",      # Includes nfc_module
     ],
+)
+pkg_install(
+    name = "foo_dist",
+    srcs = [":foo_dist_files"],
 )
 ```
 In `foo_dist`, specifying `foo_modules_install` in `data` won't include
@@ -257,7 +319,7 @@ In `foo_dist`, specifying `foo_modules_install` in `data` won't include
                 KernelBuildExtModuleInfo,
                 # Needed by KernelModuleInfo.kernel_build
                 # TODO(b/247622808): Should put the info in KernelModuleInfo directly.
-                KernelEnvAndOutputsInfo,
+                KernelSerializedEnvInfo,
                 KernelBuildInfo,
                 KernelImagesInfo,
             ],
@@ -276,6 +338,40 @@ In `foo_dist`, specifying `foo_modules_install` in `data` won't include
             cfg = "exec",
             executable = True,
             doc = "Label referring to the script to process outputs",
+        ),
+        "outs": attr.string_list(
+            doc = """ A list of additional outputs from `make modules_install`.
+
+Since external modules are returned by default,
+it can be used to obtain modules.* related files (results of depmod).
+Only files with allowed names can be added to outs. (`_OUT_ALLOWLIST`)
+```
+_OUT_ALLOWLIST = {}
+```
+Example:
+```
+kernel_modules_install(
+    name = "foo_modules_install",
+    kernel_modules = [":foo_module_list"],
+    outs = [
+        "modules.dep",
+        "modules.alias",
+    ],
+)
+```
+""".format(repr(_OUT_ALLOWLIST)),
+        ),
+        "check_dependencies": attr.bool(
+            # TODO: b/516649189 - Turn this to True by default.
+            default = False,
+            doc = """If True, check that all transitive dependencies of kernel_modules are installed.
+
+            This turns on a check during the analysis phase to ensure all the modules and
+            their dependencies are explicitly listed, which could avoid missing dependencies
+            at run time. It only does the check instead of adding the transitive modules
+            silently to ensure that all modules are noticed, as a module dependency could be
+            introduced by accident.
+            """,
         ),
     } | gcov_attrs(),
 )

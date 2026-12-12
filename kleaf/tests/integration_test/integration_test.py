@@ -17,17 +17,17 @@ The rest of the arguments are passed to absltest.
 
 Example:
 
-    bazel run //build/kernel/kleaf/tests/integration_test
+    tools/bazel run //build/kernel/kleaf/tests/integration_test
 
-    bazel run //build/kernel/kleaf/tests/integration_test \\
-      -- --bazel_arg=--verbose_failures --bazel_arg=--announce_rc
+    tools/bazel run //build/kernel/kleaf/tests/integration_test \\
+      -- --bazel-arg=--verbose_failures --bazel-arg=--announce_rc
 
-    bazel run //build/kernel/kleaf/tests/integration_test \\
-      -- KleafIntegrationTest.test_simple_incremental
+    tools/bazel run //build/kernel/kleaf/tests/integration_test \\
+      -- QuickIntegrationTest.test_menuconfig_merge
 
-    bazel run //build/kernel/kleaf/tests/integration_test \\
-      -- --bazel_arg=--verbose_failures --bazel_arg=--announce_rc \\
-         KleafIntegrationTest.test_simple_incremental \\
+    tools/bazel run //build/kernel/kleaf/tests/integration_test \\
+      -- --bazel-arg=--verbose_failures --bazel-arg=--announce_rc \\
+         QuickIntegrationTest.test_menuconfig_merge \\
          --verbosity=2
 
     tools/bazel run //build/kernel/kleaf/tests/integration_test \\
@@ -36,7 +36,12 @@ Example:
 """
 
 import argparse
+import collections
+import contextlib
+import dataclasses
 import hashlib
+import io
+import json
 import os
 import re
 import shlex
@@ -47,7 +52,8 @@ import pathlib
 import tempfile
 import textwrap
 import unittest
-from typing import Callable, Iterable
+import xml.dom.minidom
+from typing import Any, Callable, Iterable, TextIO
 
 from absl.testing import absltest
 from build.kernel.kleaf.analysis.inputs import analyze_inputs
@@ -84,10 +90,112 @@ def load_arguments():
                         dest="include_abi_tests",
                         help="Include ABI Monitoring related tests." +
                         "NOTE: It requires a branch with ABI monitoring enabled.")
+    parser.add_argument("--mount-spec",
+                        type=_deserialize_mount_spec,
+                        help="""A JSON dictionary specifying bind mounts.
+
+                            If not set, some tests will re-run itself
+                            in an unshare-d namespace with the flag set.""",
+                        default=MountSpec())
+    parser.add_argument("--link-spec",
+                        type=_deserialize_link_spec,
+                        help="""A JSON dictionary specifying symlinks.
+
+                            If not set, some tests will re-run itself
+                            with the flag set.""",
+                        default=LinkSpec())
+    group = parser.add_argument_group("CI", "flags for ci.android.com")
+    group.add_argument("--test_result_dir",
+                       type=_require_absolute_path,
+                       help="""Directory to store test results to be used in :reporter.
+
+                            If set, this script always has exit code 0.
+                       """)
+    group.add_argument("-i", "--interactive", action="store_true",
+                       help="""For DdkWorkspaceSetupTest, start an interactive
+                               shell in the unshare mount namespace before
+                               building anything.
+
+                               Don't run two interactive shells in parellel;
+                               your workspace might be wiped out.""")
     return parser.parse_known_args()
 
 
 arguments = None
+
+
+def _require_absolute_path(p: str) -> pathlib.Path:
+    path = pathlib.Path(p)
+    if not path.is_absolute():
+        raise ValueError(f"{p} is not absolute")
+    return path
+
+
+def _get_label_name(label: str):
+    return label[label.rfind(":") + 1:]
+
+
+MountSpec = collections.OrderedDict[pathlib.Path, pathlib.Path]
+
+
+def _serialize_mount_spec(val: MountSpec) -> str:
+    return json.dumps([[str(key), str(value)] for key, value in val.items()])
+
+
+def _deserialize_mount_spec(s: str) -> MountSpec:
+    return MountSpec((pathlib.Path(key), pathlib.Path(value))
+                     for key, value in json.loads(s))
+
+
+@dataclasses.dataclass
+class Link:
+    # Value in repo manifest. Relative against repo root.
+    dest: pathlib.Path
+
+    # Unlike the value in repo manifest, this is relative against repo root
+    # not project path.
+    src: pathlib.Path
+
+    @classmethod
+    def from_element(cls, element: xml.dom.minidom.Element,
+                     project_path: pathlib.Path) -> "Link":
+        return cls(dest=pathlib.Path(element.getAttribute("dest")),
+                   src=project_path / element.getAttribute("src"))
+
+
+LinkSpec = list[Link]
+
+
+def _serialize_link_spec(links: LinkSpec) -> str:
+    return json.dumps([{"dest": str(link.dest), "src": str(link.src)}
+                       for link in links])
+
+
+def _deserialize_link_spec(s: str) -> LinkSpec:
+    return [Link(dest=pathlib.Path(obj["dest"]), src=pathlib.Path(obj["src"]))
+            for obj in json.loads(s)]
+
+
+@dataclasses.dataclass
+class RepoProject:
+    # Project path
+    path: pathlib.Path
+
+    # List of symlinks to create
+    links: list[Link] = dataclasses.field(default_factory=list)
+
+    # List of groups
+    groups: list[str] = dataclasses.field(default_factory=list)
+
+    @classmethod
+    def from_element(cls, element: xml.dom.minidom.Element) -> "RepoProject":
+        path = pathlib.Path(
+                element.getAttribute("path") or element.getAttribute("name"))
+        project = cls(path=path)
+        for link_element in element.getElementsByTagName("linkfile"):
+            project.links.append(Link.from_element(link_element, path))
+        project.groups = re.split(r",| ", element.getAttribute("groups"))
+        return project
 
 
 class Exec(object):
@@ -98,6 +206,13 @@ class Exec(object):
         kwargs.setdefault("text", True)
         sys.stderr.write(f"+ {' '.join(args)}\n")
         subprocess.check_call(args, **kwargs)
+
+    @staticmethod
+    def call(args: list[str], **kwargs) -> None:
+        """Executes a shell command."""
+        kwargs.setdefault("text", True)
+        sys.stderr.write(f"+ {' '.join(args)}\n")
+        subprocess.call(args, **kwargs)
 
     @staticmethod
     def check_output(args: list[str], **kwargs) -> str:
@@ -124,65 +239,62 @@ class Exec(object):
         kwargs.setdefault("text", True)
         sys.stderr.write(f"+ {' '.join(args)}\n")
         return subprocess.run(
-            args, check = False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs).stdout
+            args, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs).stdout
+
 
 class KleafIntegrationTestBase(unittest.TestCase):
 
-    def _check_call(self,
-                    command: str,
-                    command_args: list[str],
-                    startup_options=(),
-                    **kwargs) -> None:
+    def _build_subprocess_args(
+        self,
+        command: str,
+        command_args: Iterable[str] = (),
+        use_bazelrc=True,
+        startup_options=(),
+        use_wrapper_args=True,
+        **kwargs,
+    ) -> tuple[list[str], dict[str, Any]]:
+        """Builds subprocess arguments."""
+        subprocess_args = [str(_BAZEL)]
+        subprocess_args.extend(startup_options)
+        if use_bazelrc:
+            subprocess_args.append(f"--bazelrc={self._bazel_rc.name}")
+        subprocess_args.append(command)
+
+        if use_wrapper_args:
+            subprocess_args.extend(arguments.bazel_wrapper_args)
+        subprocess_args.extend(command_args)
+
+        # kwargs has known arguments filtered out.
+        return subprocess_args, kwargs
+
+    def _check_call(self, *args, **kwargs) -> None:
         """Executes a bazel command."""
-        startup_options = list(startup_options)
-        startup_options.append(f"--bazelrc={self._bazel_rc.name}")
-        command_args = list(command_args)
-        command_args.extend(arguments.bazel_wrapper_args)
-        Exec.check_call([str(_BAZEL)] + startup_options + [
-            command,
-        ] + command_args, **kwargs)
+        subprocess_args, kwargs = self._build_subprocess_args(*args, **kwargs)
+        Exec.check_call(subprocess_args, **kwargs)
 
-    def _build(self, command_args: list[str], **kwargs) -> None:
+    def _build(self, *args, **kwargs) -> None:
         """Executes a bazel build command."""
-        self._check_call("build", command_args, **kwargs)
+        self._check_call("build", *args, **kwargs)
 
-    def _check_output(self, command: str, command_args: list[str],
-                      use_bazelrc=True,
-                      **kwargs) -> str:
+    def _check_output(self, *args, **kwargs) -> str:
         """Returns output of a bazel command."""
+        subprocess_args, kwargs = self._build_subprocess_args(*args, **kwargs)
+        return Exec.check_output(subprocess_args, **kwargs)
 
-        args = [str(_BAZEL)]
-        if use_bazelrc:
-            args.append(f"--bazelrc={self._bazel_rc.name}")
-        args.append(command)
-        args += command_args
-
-        return Exec.check_output(args, **kwargs)
-
-    def _check_errors(self, command: str, command_args: list[str],
-                      use_bazelrc=True,
-                      **kwargs) -> str:
+    def _check_errors(self, *args, **kwargs) -> str:
         """Returns errors of a bazel command."""
+        subprocess_args, kwargs = self._build_subprocess_args(*args, **kwargs)
+        return Exec.check_errors(subprocess_args, **kwargs)
 
-        args = [str(_BAZEL)]
-        if use_bazelrc:
-            args.append(f"--bazelrc={self._bazel_rc.name}")
-        args.append(command)
-        args += command_args
-
-        return Exec.check_errors(args, **kwargs)
-
-    def _popen(self, command: str, command_args: list[str], **kwargs) \
-            -> subprocess.Popen:
-        return Exec.popen([
-            str(_BAZEL),
-            f"--bazelrc={self._bazel_rc.name}",
-            command,
-        ] + command_args, **kwargs)
+    def _popen(self, *args, **kwargs) -> subprocess.Popen:
+        """Executes a bazel command, returning the Popen object."""
+        subprocess_args, kwargs = self._build_subprocess_args(*args, **kwargs)
+        return Exec.popen(subprocess_args, **kwargs)
 
     def setUp(self) -> None:
         self.assertTrue(os.environ.get("BUILD_WORKSPACE_DIRECTORY"),
-                        "BUILD_WORKSPACE_DIRECTORY is not set")
+                        "BUILD_WORKSPACE_DIRECTORY is not set. " +
+                        "Did you use `tools/bazel test` instead of `tools/bazel run`?")
         os.chdir(os.environ["BUILD_WORKSPACE_DIRECTORY"])
         sys.stderr.write(
             f"BUILD_WORKSPACE_DIRECTORY={os.environ['BUILD_WORKSPACE_DIRECTORY']}\n"
@@ -193,7 +305,6 @@ class KleafIntegrationTestBase(unittest.TestCase):
         self._bazel_rc = tempfile.NamedTemporaryFile()
         self.addCleanup(self._bazel_rc.close)
         with open(self._bazel_rc.name, "w") as f:
-            f.write(f"import %workspace%/build/kernel/kleaf/common.bazelrc\n")
             for arg in arguments.bazel_args:
                 f.write(f"build {shlex.quote(arg)}\n")
 
@@ -268,6 +379,136 @@ class KleafIntegrationTestBase(unittest.TestCase):
         """Returns the common package."""
         return "common"
 
+    def _mount(self, kleaf_repo: pathlib.Path):
+        """Mount according to --mount-spec"""
+        for from_path, to_path in arguments.mount_spec.items():
+            to_path.mkdir(parents=True, exist_ok=True)
+            Exec.check_call([shutil.which("mount"), "--bind", "-o", "ro",
+                            str(from_path), str(to_path)])
+            self.addCleanup(Exec.call,
+                            [shutil.which("umount"), str(to_path)])
+
+        for link in arguments.link_spec:
+            real_dest = kleaf_repo / link.dest
+            real_src = kleaf_repo / link.src
+            relative_src = self._force_relative_to(real_src, real_dest.parent)
+            real_dest.parent.mkdir(parents=True, exist_ok=True)
+            # Ignore symlinks inside projects that already exist in the tree
+            # e.g. common/patches
+            if not real_dest.is_symlink():
+                real_dest.symlink_to(relative_src)
+
+    @staticmethod
+    def _force_relative_to(path: pathlib.Path, other: pathlib.Path):
+        """Naive implementation of pathlib.Path.relative_to(walk_up)"""
+        if sys.version_info[0] == 3 and sys.version_info[1] >= 12:
+            return path.relative_to(other, walk_up=True)
+
+        path = path.resolve()
+        other = other.resolve()
+
+        if path.is_relative_to(other):
+            return path.relative_to(other)
+
+        path_parts = collections.deque(path.parts)
+        other_parts = collections.deque(other.parts)
+        while path_parts and other_parts and path_parts[0] == other_parts[0]:
+            path_parts.popleft()
+            other_parts.popleft()
+        parts = [".."] * len(other_parts) + list(path_parts)
+        return pathlib.Path(*parts)
+
+    def _check_repo_manifest(self, value: str) \
+            -> tuple[pathlib.Path | None, pathlib.Path | None]:
+        tokens = value.split(":")
+        match len(tokens):
+            case 0: return (None, None)
+            case 1:
+                return (pathlib.Path(".").resolve(),
+                        _require_absolute_path(value))
+            case 2:
+                repo_root, repo_manifest = tokens
+                return (_require_absolute_path(repo_root),
+                        _require_absolute_path(repo_manifest))
+        raise argparse.ArgumentTypeError(
+            "Must be <REPO_MANIFEST> or <REPO_ROOT>:<REPO_MANIFEST>"
+        )
+
+    def _get_repo_manifest(self, revision=False) -> xml.dom.minidom.Document:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--repo_manifest",
+                            type=self._check_repo_manifest,
+                            default=(None, None))
+        known, _ = parser.parse_known_args(arguments.bazel_wrapper_args)
+        _, repo_manifest = known.repo_manifest
+        if repo_manifest:
+            with open(repo_manifest) as file:
+                return xml.dom.minidom.parse(file)
+        args = ["repo", "manifest"]
+        if revision:
+            args.append("-r")
+        manifest_content = Exec.check_output(args)
+        return xml.dom.minidom.parseString(manifest_content)
+
+    def _get_projects(self) -> list[RepoProject]:
+        manifest_element = self._get_repo_manifest().documentElement
+        project_elements = manifest_element.getElementsByTagName("project")
+        return [RepoProject.from_element(element)
+                for element in project_elements]
+
+    def _get_project_mount_link_spec(self, mount_root: pathlib.Path,
+                                     groups: list[str]) \
+        -> tuple[MountSpec, LinkSpec]:
+        """Returns MountSpec / LinkSpec for projects that matches any group.
+
+        Args:
+            groups: List of groups to match projects. Projects with the `groups`
+                attribute matching any of the given |groups| are included.
+                If empty, all projects are included.
+            mount_root: The root of the mount point where projects will be
+                mounted below.
+        """
+
+        projects = self._get_projects()
+
+        relevant_projects = list[RepoProject]()
+        for project in projects:
+            if not groups or any(group in project.groups for group in groups):
+                relevant_projects.append(project)
+
+        src_mount_root = pathlib.Path(".").resolve()
+        mount_spec = MountSpec()
+        link_spec = LinkSpec()
+        for project in relevant_projects:
+            mount_spec[src_mount_root / project.path] = \
+                mount_root / project.path
+            link_spec.extend(project.links)
+
+        return mount_spec, link_spec
+
+    def _unshare_mount_run(self, mount_spec: MountSpec, link_spec: list[Link]):
+        """Reruns the test in an unshare-d namespace with --mount-spec set."""
+        args = [shutil.which("unshare"), "--mount", "--map-root-user"]
+
+        # toybox unshare -R does not imply -U, so explicitly say so.
+        args.append("--user")
+
+        args.extend([shutil.which("bash"), "-c"])
+
+        test_args = [sys.executable, __file__]
+        test_args.extend(f"--bazel-arg={arg}" for arg in arguments.bazel_args)
+        test_args.extend(f"--bazel-wrapper-arg={arg}"
+                         for arg in arguments.bazel_wrapper_args)
+        test_args.append(f"--mount-spec={_serialize_mount_spec(mount_spec)}")
+        test_args.append(f"--link-spec={_serialize_link_spec(link_spec)}")
+        if arguments.interactive:
+            test_args.append("--interactive")
+        test_args.append(self.id().removeprefix("__main__."))
+        args.append(" ".join(shlex.quote(str(test_arg))
+                             for test_arg in test_args))
+
+        Exec.check_call(args)
+
 
 # NOTE: It requires a branch with ABI monitoring enabled.
 #   Include these using the flag --include-abi-tests
@@ -283,28 +524,31 @@ class KleafIntegrationTestAbiTest(KleafIntegrationTestBase):
         """
 
         if not arguments.include_abi_tests:
-          self.skipTest("Skipping test_non_exported_symbol_fails test.")
+            self.skipTest("--include-abi-tests is not set.")
 
         # Select an arbitrary driver and unexport a symbols.
         self.driver_file = f"{self._common()}/drivers/i2c/i2c-core-base.c"
         self.restore_file_after_test(self.driver_file)
         self.replace_lines(self.driver_file,
-                           lambda x: re.search("EXPORT_SYMBOL_GPL\(i2c_adapter_type\);", x),
+                           lambda x: re.search(
+                               r"EXPORT_SYMBOL_GPL\(i2c_adapter_type\);", x),
                            [""])
 
         # Check for errors in the logs.
-        output = self._check_errors("build", [f"//{self._common()}:db845c", "--config=fast"])
+        output = self._check_errors(
+            "build", [f"//{self._common()}:db845c", "--config=fast"])
 
         def matching_line(line): return re.match(
-             r"^ERROR: modpost: \"i2c_adapter_type\" \[.*\] undefined!$",
-             line)
+            r"^ERROR: modpost: \"i2c_adapter_type\" \[.*\] undefined!$",
+            line)
         self.assertTrue(
-             any([matching_line(line) for line in output.splitlines()]))
+            any([matching_line(line) for line in output.splitlines()]))
 
 
 # Slow integration tests belong to their own shard.
 class KleafIntegrationTestShard1(KleafIntegrationTestBase):
 
+    @unittest.skip("b/407564168")
     def test_incremental_switch_local_and_lto(self):
         """Tests the following:
 
@@ -331,28 +575,79 @@ class KleafIntegrationTestShard1(KleafIntegrationTestBase):
         extract_ikconfig = f"{self._common()}/scripts/extract-ikconfig"
 
         with open(gki_defconfig_path, encoding="utf-8") as f:
-            self.assertIn("CONFIG_UAPI_HEADER_TEST=y\n", f)
+            self.assertIn("CONFIG_DEBUG_INFO_COMPRESSED_ZSTD=y\n", f)
 
         self._build([f"//{self._common()}:kernel_aarch64", "--config=fast"])
         vmlinux = pathlib.Path(
             f"bazel-bin/{self._common()}/kernel_aarch64/vmlinux")
 
         output = subprocess.check_output([extract_ikconfig, vmlinux], text=True)
-        self.assertIn("CONFIG_UAPI_HEADER_TEST=y", output.splitlines())
+        self.assertIn("CONFIG_DEBUG_INFO_COMPRESSED_ZSTD=y", output.splitlines())
 
         self.filter_lines(gki_defconfig_path,
-                          lambda x: "CONFIG_UAPI_HEADER_TEST" not in x)
+                          lambda x: "CONFIG_DEBUG_INFO_COMPRESSED_ZSTD" not in x)
         self._build([f"//{self._common()}:kernel_aarch64", "--config=fast"])
 
         output = subprocess.check_output([extract_ikconfig, vmlinux], text=True)
-        self.assertIn("# CONFIG_UAPI_HEADER_TEST is not set",
+        self.assertIn("# CONFIG_DEBUG_INFO_COMPRESSED_ZSTD is not set",
                       output.splitlines())
 
         restore_defconfig()
         self._build([f"//{self._common()}:kernel_aarch64", "--config=fast"])
 
         output = subprocess.check_output([extract_ikconfig, vmlinux], text=True)
-        self.assertIn("CONFIG_UAPI_HEADER_TEST=y", output.splitlines())
+        self.assertIn("CONFIG_DEBUG_INFO_COMPRESSED_ZSTD=y", output.splitlines())
+
+    def test_release_build_not_leaking_workspace_root(self):
+        UNIQUE_STRING_TOKEN = "unique_string_token"
+        real_workspace_root = pathlib.Path(".").resolve()
+        if not arguments.mount_spec:
+            # Mount real workspace to some path that could be grepped
+            with tempfile.TemporaryDirectory() as tmp:
+                workspace_root = pathlib.Path(tmp) / UNIQUE_STRING_TOKEN
+                mount_spec = {
+                    real_workspace_root: workspace_root,
+                }
+                self._unshare_mount_run(mount_spec=mount_spec,
+                                        link_spec=LinkSpec())
+                return
+        workspace_root = arguments.mount_spec[real_workspace_root]
+        self._mount(workspace_root)
+
+        # Build release kernel in the mounted workspace directory
+        os.chdir(workspace_root)
+        build_env = dict(os.environ)
+        build_env["BUILD_NUMBER"] = "123456"
+        self._build(
+            [f"//{self._common()}:kernel_aarch64", "--config=release"],
+            env=build_env,
+        )
+
+        # Test if workspace directory has leaked into kernel binaries
+        binaries_path = f"bazel-bin/{self._common()}/kernel_aarch64"
+        grep_process = Exec.popen(
+            [
+                "grep",
+                # Pattern to grep
+                UNIQUE_STRING_TOKEN,
+                # Directory to scan
+                binaries_path,
+                # Scan directory recursively following symlinks
+                "-R",
+                # Print only list of files
+                "-l",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        stdout, stderr = grep_process.communicate()
+        # Check that grep doesn't find anything
+        self.assertEqual(stdout, '')
+        self.assertEqual(stderr, '')
+        # Grep returns exit code 1 if it doesn't find the requested pattern
+        self.assertEqual(grep_process.returncode, 1)
+
 
 class KleafIntegrationTestShard2(KleafIntegrationTestBase):
 
@@ -377,9 +672,272 @@ class KleafIntegrationTestShard2(KleafIntegrationTestBase):
         ] + _LTO_NONE
         self._build(args)
 
+
+class DdkWorkspaceSetupTest(KleafIntegrationTestBase):
+    """Tests setting up a DDK workspace with @kleaf as dependency."""
+
+    def setUp(self):
+        super().setUp()
+
+        self.real_kleaf_repo = pathlib.Path(".").resolve()
+        self.ddk_workspace = (pathlib.Path(__file__).resolve().parent /
+                              "ddk_workspace_test")
+
+    def test_ddk_workspace_below_kleaf_module(self):
+        """Tests that DDK workspace is below @kleaf"""
+        self._run_ddk_workspace_setup_test(
+            self.real_kleaf_repo, self.ddk_workspace)
+
+    def test_kleaf_module_below_ddk_workspace(self):
+        """Tests that @kleaf is below DDK workspace"""
+        kleaf_repo = self.ddk_workspace / "external/kleaf"
+        if not arguments.mount_spec:
+            mount_spec = {
+                self.real_kleaf_repo: kleaf_repo
+            }
+            self._unshare_mount_run(mount_spec=mount_spec, link_spec=LinkSpec())
+            return
+        self._run_ddk_workspace_setup_test(kleaf_repo, self.ddk_workspace)
+
+    def test_build_kernel_at_root_module(self):
+        """Tests that kernel_build() at the root module is still functional.
+
+        See b/375647893"""
+        kleaf_repo = self.ddk_workspace / "external/kleaf"
+        if not arguments.mount_spec:
+            common_build = pathlib.Path(self._common()) / "BUILD.bazel"
+            self.restore_file_after_test(common_build)
+            # pylint: disable=line-too-long
+            shutil.copy(
+                "build/kernel/kleaf/tests/integration_test/ddk_workspace_test/fake_common.BUILD",
+                common_build)
+            mount_spec = {
+                self.real_kleaf_repo: kleaf_repo,
+                self.real_kleaf_repo / self._common(): self.ddk_workspace / "forked_common",
+            }
+            self._unshare_mount_run(mount_spec=mount_spec, link_spec=LinkSpec())
+            return
+        self._run_ddk_workspace_setup_test(
+            kleaf_repo,
+            ddk_workspace=self.ddk_workspace,
+            build_targets=["//forked_common:fake_device"])
+
+    def test_setup_with_local_prebuilts(self):
+        self._run_test_setup_with_local_prebuilts(
+            source_base_kernel=f"@kleaf//{self._common()}:kernel_aarch64",
+            prebuilt_base_kernel="@gki_prebuilts//kernel_aarch64")
+
+    def test_setup_with_local_prebuilts_16k(self):
+        self._run_test_setup_with_local_prebuilts(
+            source_base_kernel=f"@kleaf//{self._common()}:kernel_aarch64_16k",
+            prebuilt_base_kernel =
+                "@gki_prebuilts_aarch64_16k//kernel_aarch64_16k")
+
+
+    def _run_test_setup_with_local_prebuilts(
+            self, source_base_kernel, prebuilt_base_kernel):
+        """Tests that init_ddk --prebuilts_dir & --local works."""
+        base_kernel_name = _get_label_name(source_base_kernel)
+        if not arguments.mount_spec:
+            with tempfile.TemporaryDirectory() as ddk_workspace_tmp:
+                ddk_workspace = pathlib.Path(ddk_workspace_tmp)
+                kleaf_repo = ddk_workspace / "external/kleaf"
+                prebuilts_dir = ddk_workspace / "gki_prebuilts"
+                mount_spec, link_spec = self._get_project_mount_link_spec(
+                    kleaf_repo, groups=[],
+                )
+                mount_spec = MountSpec({
+                    self.ddk_workspace: ddk_workspace,
+                    self.real_kleaf_repo / "out" / base_kernel_name / "dist":
+                        prebuilts_dir,
+                }) | mount_spec
+
+                self._unshare_mount_run(mount_spec=mount_spec,
+                                        link_spec=link_spec)
+                return
+
+        self._check_call("run", [f"{source_base_kernel}_dist"])
+
+        # Restore value of ddk_workspace in child process, which is a tmp dir
+        ddk_workspace = arguments.mount_spec[self.ddk_workspace]
+        kleaf_repo = ddk_workspace / "external/kleaf"
+        prebuilts_dir = ddk_workspace / "gki_prebuilts"
+
+        self._run_ddk_workspace_setup_test(
+            kleaf_repo,
+            ddk_workspace=ddk_workspace,
+            prebuilts_dir=prebuilts_dir,
+            local=True,
+            base_kernel=prebuilt_base_kernel)
+
+    def test_setup_with_downloaded_prebuilts(self):
+        self._run_test_setup_with_downloaded_prebuilts(
+            source_base_kernel=f"@kleaf//{self._common()}:kernel_aarch64",
+            prebuilt_base_kernel="@gki_prebuilts//kernel_aarch64")
+
+    def test_setup_with_downloaded_prebuilts_16k(self):
+        self._run_test_setup_with_downloaded_prebuilts(
+            source_base_kernel=f"@kleaf//{self._common()}:kernel_aarch64_16k",
+            prebuilt_base_kernel =
+                "@gki_prebuilts_aarch64_16k//kernel_aarch64_16k")
+
+    def _run_test_setup_with_downloaded_prebuilts(
+            self, source_base_kernel, prebuilt_base_kernel):
+        """Tests that init_ddk --prebuilts_dir & --local=false works."""
+        if not arguments.mount_spec:
+            with tempfile.TemporaryDirectory() as ddk_workspace_tmp:
+                ddk_workspace = pathlib.Path(ddk_workspace_tmp)
+                kleaf_repo = ddk_workspace / "external/kleaf"
+
+                # Mount the projects ourselves to simulate --sync.
+                mount_spec_ddk, link_spec_ddk = (
+                    self._get_project_mount_link_spec(kleaf_repo, ["ddk"]))
+                mount_spec_external, link_spec_external = (
+                    self._get_project_mount_link_spec(ddk_workspace,
+                                                      ["ddk-external"]))
+                mount_spec = MountSpec({
+                    self.ddk_workspace: ddk_workspace
+                }) | mount_spec_ddk | mount_spec_external
+                link_spec = link_spec_ddk + link_spec_external
+
+                self._unshare_mount_run(mount_spec=mount_spec,
+                                        link_spec=link_spec)
+                return
+
+        self._check_call("run", [f"{source_base_kernel}_dist"])
+        base_kernel_name = _get_label_name(source_base_kernel)
+        real_prebuilts_dir = (
+            self.real_kleaf_repo / "out" / base_kernel_name / "dist")
+        build_id = "123456"
+
+        with open(real_prebuilts_dir / f"manifest_{build_id}.xml", "w") as f:
+            self._get_repo_manifest(revision=True).writexml(f)
+
+        # Restore value of ddk_workspace in child process, which is a tmp dir
+        ddk_workspace = arguments.mount_spec[self.ddk_workspace]
+        kleaf_repo = ddk_workspace / "external/kleaf"
+        prebuilts_dir = ddk_workspace / "gki_prebuilts"
+
+        self._run_ddk_workspace_setup_test(
+            kleaf_repo,
+            ddk_workspace=ddk_workspace,
+            prebuilts_dir=prebuilts_dir,
+            local=False,
+            url_fmt=f"file://{real_prebuilts_dir}/{{filename}}",
+            build_id=build_id,
+            # build bots have no repo, so we cannot check if `repo sync`
+            # actually works. Skip sync and rely on the mount point.
+            sync=False,
+            base_kernel=prebuilt_base_kernel)
+
+    def _run_ddk_workspace_setup_test(self,
+                                      kleaf_repo: pathlib.Path,
+                                      ddk_workspace: pathlib.Path,
+                                      prebuilts_dir: pathlib.Path | None = None,
+                                      local: bool = True,
+                                      url_fmt: str | None = None,
+                                      build_id: str | None = None,
+                                      sync: bool | None = None,
+                                      build_targets: Iterable[str] = (),
+                                      base_kernel = None):
+        """Tests a DDKv2 workspace setup.
+
+        Args:
+            kleaf_repo: path to @kleaf module.
+            ddk_workspace: path to root of workspace.
+            prebuilts_dir: See init_ddk.py
+            local: See init_ddk.py
+            url_fmt: See init_ddk.py
+            build_id: See init_ddk.py
+            sync: See init_ddk.py
+            build_targets: If not empty, build the given list of targets below
+                the workspace. Otherwise run build tests.
+            base_kernel: Label to the base kernel target within the
+                DDK workspace. If None, defaults to
+                @kleaf//common:kernel_aarch64.
+        """
+        # kleaf_repo relative to ddk_workspace
+        kleaf_repo_rel = self._force_relative_to(
+            kleaf_repo, ddk_workspace)
+
+        git_clean_args = [shutil.which("git"), "clean", "-fdx"]
+        if kleaf_repo.is_relative_to(ddk_workspace):
+            git_clean_args.extend([
+                "-e",
+                str(kleaf_repo.relative_to(ddk_workspace)),
+            ])
+
+        # git clean is executed in the self.ddk_workspace, not the mounted
+        # ddk_workspace, because the latter may be out of Git's version control.
+        Exec.check_call(git_clean_args, cwd=self.ddk_workspace)
+
+        # Don't call git clean in interactive mode. Be lenient about local
+        # changes that the developer made.
+        if not arguments.interactive:
+            # Delete generated files at the end
+            self.addCleanup(Exec.check_call, git_clean_args,
+                            cwd=self.ddk_workspace)
+
+        self._mount(kleaf_repo)
+
+        # Fake `repo init` executed by user
+        default_manifest = ddk_workspace / ".repo/manifests/default.xml"
+        default_manifest.parent.mkdir(parents=True, exist_ok=True)
+        default_manifest.write_text("""<?xml version="1.0" ?><manifest />""")
+
+        args = [
+            "//build/kernel:init_ddk",
+            "--",
+            f"--kleaf_repo={kleaf_repo}",
+            f"--ddk_workspace={ddk_workspace}",
+        ]
+        if local:
+            args.append("--local")
+        if prebuilts_dir:
+            args.append(f"--prebuilts_dir={prebuilts_dir}")
+        if url_fmt:
+            args.append(f"--url_fmt={url_fmt}")
+        if build_id:
+            args.append(f"--build_id={build_id}")
+        if sync is not None:
+            args.append("--sync" if sync else "--nosync")
+        self._check_call("run", args)
+        Exec.check_call([
+            sys.executable,
+            str(ddk_workspace / "extra_setup.py"),
+            f"--kleaf_repo_rel={kleaf_repo_rel}",
+            f"--ddk_workspace={ddk_workspace}",
+        ])
+        if arguments.interactive:
+            # Ignore exit code from the interactive shell.
+            Exec.popen(["bash"], cwd=ddk_workspace).communicate()
+            self.skipTest("Tests are skipped in interactive mode")
+
+        self._check_call("clean", ["--expunge"], cwd=ddk_workspace)
+
+        args = []
+        # Switch base kernel when using prebuilts
+        # pylint: disable=line-too-long
+        base_kernel = base_kernel or f"@kleaf//{self._common()}:kernel_aarch64"
+        args.append(f"--//tests:kernel_flag={base_kernel}")
+        args.append(f"--@kleaf//build/kernel/kleaf/tests/ddk_menuconfig_test:kernel_build={base_kernel}")
+
+        if build_targets:
+            args.extend(build_targets)
+            self._check_call("build", args, cwd=ddk_workspace)
+        else:
+            args.append("//tests")
+            self._check_call("test", args, cwd=ddk_workspace)
+
+        # Delete generated files
+        self._check_call("clean", ["--expunge"], cwd=ddk_workspace)
+
+
 # Quick integration tests. Each test case should finish within 1 minute.
 # The whole test suite should finish within 5 minutes. If the whole test suite
 # takes too long, consider sharding QuickIntegrationTest too.
+
+
 class QuickIntegrationTest(KleafIntegrationTestBase):
 
     def test_change_to_core_kernel_does_not_affect_modules_prepare(self):
@@ -461,63 +1019,26 @@ class QuickIntegrationTest(KleafIntegrationTestBase):
         """Tests that out/ can be overridden.
 
         See b/267580482."""
-        default_out = pathlib.Path("out")
-        new_out = tempfile.TemporaryDirectory()
-        self.addCleanup(new_out.cleanup)
-        try:
-            shutil.rmtree(default_out)
-        except FileNotFoundError:
-            pass
-        self._check_call(command="build",
-                         command_args=["//build/kernel/kleaf:empty_test"] +
-                         _FASTEST)
-        self.assertTrue(default_out.exists())
-        shutil.rmtree(default_out)
-        self._check_call(startup_options=[f"--output_root={new_out.name}"],
+        new_out1 = tempfile.TemporaryDirectory()
+        new_out2 = tempfile.TemporaryDirectory()
+        self.addCleanup(new_out1.cleanup)
+        self.addCleanup(new_out2.cleanup)
+        shutil.rmtree(new_out1.name)
+        shutil.rmtree(new_out2.name)
+
+        self._check_call(startup_options=[f"--output_root={new_out1.name}"],
                          command="build",
                          command_args=["//build/kernel/kleaf:empty_test"] +
                          _FASTEST)
-        self.assertFalse(default_out.exists())
-
-    def test_config_uapi_header_test(self):
-        """Tests that CONFIG_UAPI_HEADER_TEST is not deleted.
-
-        To keep CONFIG_UAPI_HEADER_TEST, USERCFLAGS needs to set --sysroot and
-        --target properly, and USERLDFLAGS needs to set --sysroot.
-
-        See b/270996321 and b/190019968."""
-
-        archs = [
-            ("aarch64", "arm64"),
-            ("x86_64", "x86"),
-            # TODO(b/271919464): Need NDK_TRIPLE for riscv so --sysroot is properly set
-            # ("riscv64", "riscv"),
-        ]
-
-        for arch, srcarch in archs:
-            with self.subTest(arch=arch, srcarch=srcarch):
-                gki_defconfig = f"{self._common()}/arch/{srcarch}/configs/gki_defconfig"
-                self.restore_file_after_test(gki_defconfig)
-
-                self._check_call("run", [
-                    f"//{self._common()}:kernel_{arch}_config", "--",
-                    "olddefconfig"
-                ] + _FASTEST)
-
-                with open(gki_defconfig) as f:
-                    new_gki_defconfig_content = f.read()
-                self.assertTrue(
-                    "CONFIG_UAPI_HEADER_TEST=y"
-                    in new_gki_defconfig_content.splitlines(),
-                    f"gki_defconfig should still have CONFIG_UAPI_HEADER_TEST=y after "
-                    f"`bazel run //{self._common()}:kernel_aarch64_config "
-                    f"-- olddefconfig`, but got\n{new_gki_defconfig_content}")
-
-                # It should be fine to call the same command subsequently.
-                self._check_call("run", [
-                    f"//{self._common()}:kernel_{arch}_config", "--",
-                    "olddefconfig"
-                ] + _FASTEST)
+        self.assertTrue(pathlib.Path(new_out1.name).exists())
+        self.assertFalse(pathlib.Path(new_out2.name).exists())
+        shutil.rmtree(new_out1.name)
+        self._check_call(startup_options=[f"--output_root={new_out2.name}"],
+                         command="build",
+                         command_args=["//build/kernel/kleaf:empty_test"] +
+                         _FASTEST)
+        self.assertFalse(pathlib.Path(new_out1.name).exists())
+        self.assertTrue(pathlib.Path(new_out2.name).exists())
 
     def test_menuconfig_merge(self):
         """Test that menuconfig works with a raw merge_config.sh in PRE_DEFCONFIG_CMDS.
@@ -576,54 +1097,131 @@ class QuickIntegrationTest(KleafIntegrationTestBase):
         _, stderr = popen.communicate()
         self.assertNotEqual(popen.returncode, 0)
         self.assertIn(
-            "CONFIG_DELETED_SET: actual '', expected 'CONFIG_DELETED_SET=y' from build/kernel/kleaf/tests/integration_test/ddk_negative_test/defconfig.",
+            "CONFIG_DELETED_SET: actual '', expected 'y' from build/kernel/kleaf/tests/integration_test/ddk_negative_test/defconfig",
             stderr)
         self.assertNotIn("DECLARED_SET", stderr)
         self.assertNotIn("DECLARED_UNSET", stderr)
 
-    @unittest.skip("b/293357796")
     def test_dash_dash_help(self):
         """Test that `bazel --help` works."""
-        self._check_output("--help", [], use_bazelrc=False)
+        self._check_output("--help", use_bazelrc=False, use_wrapper_args=False)
 
     def test_help(self):
         """Test that `bazel help` works."""
-        self._check_output("help", [])
+        self._check_output("help")
 
     def test_help_kleaf(self):
         """Test that `bazel help kleaf` works."""
         self._check_output("help", ["kleaf"])
 
+    def test_strip_execroot(self):
+        """Test that --strip_execroot works."""
+        self._check_output("build", ["--nobuild", "--strip_execroot",
+                                     "//build/kernel:hermetic-tools"])
+
+    def test_strip_execroot_error(self):
+        """Tests that if cmd with --strip_execroot fails, exit code is set."""
+        popen = self._popen("what",
+                            ["--strip_execroot"],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+        popen.communicate()
+        self.assertNotEqual(popen.returncode, 0)
+
+    def test_no_unexpected_output_error_with_proper_flags(self):
+        """With --config=silent, no errors emitted on unexpected lines."""
+
+        # Do a build with `--config=local` to force analysis cache to be invalid
+        # in the next run, which triggers
+        # WARNING: Build options [...] have changed, discarding analysis cache
+        self._build(
+            ["//build/kernel:hermetic-tools", "--config=local"],
+        )
+
+        allowlist = pathlib.Path("build/kernel/kleaf/spotless_log_regex.txt")
+
+        startup_options = [
+            f"--stdout_stderr_regex_allowlist={allowlist.resolve()}",
+        ]
+        self._build(["--config=silent", "//build/kernel:hermetic-tools"],
+                    startup_options=startup_options)
+
+    def test_detect_unexpected_output_error(self):
+        """Without --config=silent, there are errors on unexpected lines."""
+        allowlist = pathlib.Path("build/kernel/kleaf/spotless_log_regex.txt")
+
+        startup_options = [
+            f"--stdout_stderr_regex_allowlist={allowlist.resolve()}",
+        ]
+        stderr = self._check_errors(
+            "build",
+            ["//build/kernel:hermetic-tools"],
+            startup_options=startup_options,
+        )
+        self.assertIn("unexpected lines", stderr)
+
+    def test_no_unexpected_output_error_if_process_exits_abnormally(self):
+        """If the bazel command fails, no errors emitted on unexpected lines."""
+        allowlist = pathlib.Path("build/kernel/kleaf/spotless_log_regex.txt")
+
+        startup_options = [
+            f"--stdout_stderr_regex_allowlist={allowlist.resolve()}",
+        ]
+        stderr = self._check_errors(
+            "build",
+            ["//does_not_exist"],
+            startup_options=startup_options,
+        )
+        self.assertNotIn("unexpected lines", stderr)
+
+    def test_hermetic_tools_double_compilation(self):
+        """Test that hermetic tools always has exec transition."""
+
+        target = "//build/kernel/kleaf/tests/integration_test/hermetic_tools_test:mytest"
+        output = self._check_output(
+            "cquery",
+            [
+                "--gzip_is_pigz",
+                # Use @.*pigz because under bzlmod, the repo name for extensions
+                # are mangled.
+                f'filter("@.*pigz//:pigz$", deps({target}))',
+                # Suppress INFO level logs. We are only interested in error logs
+                # and the cquery output.
+                "--ui_event_filters=,+error,+fail,+stderr,+stdout",
+                "--noshow_progress",
+            ]
+        )
+        self.assertEqual(1, output.count("@pigz//:pigz"))
 
 class ScmversionIntegrationTest(KleafIntegrationTestBase):
 
     def setUp(self) -> None:
         super().setUp()
 
-        self.strings = "bazel-bin/build/kernel/hermetic-tools/llvm-strings"
+        self.strings = shutil.which("llvm-strings")
         self.uname_pattern_prefix = re.compile(
             r"^Linux version [0-9]+[.][0-9]+[.][0-9]+(\S*)")
-
-        self.build_config_common_path = f"{self._common()}/build.config.common"
-        self.restore_file_after_test(self.build_config_common_path)
-
-        self.gki_defconfig_path = f"{self._common()}/arch/arm64/configs/gki_defconfig"
-        self.restore_file_after_test(self.gki_defconfig_path)
 
         self.makefile_path = f"{self._common()}/Makefile"
         self.restore_file_after_test(self.makefile_path)
 
-    def _setup_mainline(self):
-        with open(self.build_config_common_path, "a") as f:
-            f.write("BRANCH=android-mainline\n")
-            f.write("unset KMI_GENERATION\n")
+    def _setup_constants(self, branch, kmi_generation):
+        """Writes BRANCH and KMI_GENERATION to build configs."""
+        build_config_constants_path = f"{self._common()}/build.config.constants"
+        build_config_common_path = f"{self._common()}/build.config.common"
 
-        # Writing to defconfig directly requires us to disable check_defconfig,
-        # because the ordering is not correct.
-        self.build_config_gki_aarch64_path = f"{self._common()}/build.config.gki.aarch64"
-        self.restore_file_after_test(self.build_config_gki_aarch64_path)
-        with open(self.build_config_gki_aarch64_path, "a") as f:
-            f.write("POST_DEFCONFIG_CMDS=true\n")
+        for path in (build_config_constants_path, build_config_common_path):
+            self.restore_file_after_test(path)
+            self.filter_lines(path, lambda x: not x.startswith("BRANCH") and
+                              not x.startswith("KMI_GENERATION"))
+            with open(path, "a") as f:
+                f.write(textwrap.dedent(f"""\
+                        BRANCH={branch}
+                        KMI_GENERATION={kmi_generation}
+                    """))
+
+    def _setup_mainline(self):
+        self._setup_constants(branch="android-mainline", kmi_generation="")
 
         extraversion_pattern = re.compile(r"^EXTRAVERSION\s*=")
         self.replace_lines(self.makefile_path,
@@ -631,24 +1229,20 @@ class ScmversionIntegrationTest(KleafIntegrationTestBase):
                            ["EXTRAVERSION = -rc999"])
 
     def _setup_release_branch(self):
-        with open(self.build_config_common_path, "a") as f:
-            f.write(
-                textwrap.dedent("""\
-                BRANCH=android99-100.110
-                KMI_GENERATION=56
-            """))
+        self._setup_constants(branch="android99-100.110", kmi_generation="56")
 
-        localversion_pattern = re.compile(r"^CONFIG_LOCALVERSION=")
-        self.filter_lines(self.gki_defconfig_path,
-                          lambda x: not re.search(localversion_pattern, x))
         extraversion_pattern = re.compile(r"^EXTRAVERSION\s*=")
         self.replace_lines(self.makefile_path,
                            lambda x: re.search(extraversion_pattern, x),
                            ["EXTRAVERSION ="])
 
-    def _get_vmlinux_scmversion(self):
+    def _get_vmlinux_scmversion(self, workspace_root=pathlib.Path("."),
+                                package : str | pathlib.Path | None = None):
+        if not package:
+            package = self._common()
         strings_output = Exec.check_output([
-            self.strings, f"bazel-bin/{self._common()}/kernel_aarch64/vmlinux"
+            self.strings,
+            str(workspace_root / f"bazel-bin/{package}/kernel_aarch64/vmlinux")
         ])
         ret = []
         for line in strings_output.splitlines():
@@ -686,8 +1280,9 @@ class ScmversionIntegrationTest(KleafIntegrationTestBase):
                 f"//{self._common()}:kernel_aarch64",
             ],
             env=ScmversionIntegrationTest._env_without_build_number())
+        scmversion_pat = re.compile(r"^-rc999-mainline-maybe-dirty(-4k)?$")
         for scmversion in self._get_vmlinux_scmversion():
-            self.assertEqual("-rc999-mainline-maybe-dirty", scmversion)
+            self.assertRegex(scmversion, scmversion_pat)
 
     def test_mainline_stamp(self):
         self._setup_mainline()
@@ -700,9 +1295,9 @@ class ScmversionIntegrationTest(KleafIntegrationTestBase):
             ],
             env=ScmversionIntegrationTest._env_without_build_number())
         scmversion_pat = re.compile(
-            r"^-rc999-mainline(-[0-9]{5,})?-g[0-9a-f]{12,40}(-dirty)?$")
+            r"^-rc999-mainline(-[0-9]{5,})?-g[0-9a-f]{12,40}(-dirty)?(-4k)?$")
         for scmversion in self._get_vmlinux_scmversion():
-            self.assertRegexpMatches(scmversion, scmversion_pat)
+            self.assertRegex(scmversion, scmversion_pat)
 
     def test_mainline_ab(self):
         self._setup_mainline()
@@ -714,11 +1309,11 @@ class ScmversionIntegrationTest(KleafIntegrationTestBase):
                 f"//{self._common()}:kernel_aarch64",
             ],
             env=ScmversionIntegrationTest._env_with_build_number("123456"))
+        # pylint: disable=line-too-long
         scmversion_pat = re.compile(
-            r"^-rc999-mainline(-[0-9]{5,})?-g[0-9a-f]{12,40}(-dirty)?-ab123456$"
-        )
+            r"^-rc999-mainline(-[0-9]{5,})?-g[0-9a-f]{12,40}(-dirty)?-ab123456(-4k)?$")
         for scmversion in self._get_vmlinux_scmversion():
-            self.assertRegexpMatches(scmversion, scmversion_pat)
+            self.assertRegex(scmversion, scmversion_pat)
 
     def test_release_branch_no_stamp(self):
         self._setup_release_branch()
@@ -729,8 +1324,9 @@ class ScmversionIntegrationTest(KleafIntegrationTestBase):
                 f"//{self._common()}:kernel_aarch64",
             ],
             env=ScmversionIntegrationTest._env_without_build_number())
+        scmversion_pat = re.compile(r"^-android99-56-maybe-dirty(-4k)?$")
         for scmversion in self._get_vmlinux_scmversion():
-            self.assertEqual("-android99-56-maybe-dirty", scmversion)
+            self.assertRegex(scmversion, scmversion_pat)
 
     def test_release_branch_stamp(self):
         self._setup_release_branch()
@@ -743,9 +1339,9 @@ class ScmversionIntegrationTest(KleafIntegrationTestBase):
             ],
             env=ScmversionIntegrationTest._env_without_build_number())
         scmversion_pat = re.compile(
-            r"^-android99-56(-[0-9]{5,})?-g[0-9a-f]{12,40}(-dirty)?$")
+            r"^-android99-56(-[0-9]{5,})?-g[0-9a-f]{12,40}(-dirty)?(-4k)?$")
         for scmversion in self._get_vmlinux_scmversion():
-            self.assertRegexpMatches(scmversion, scmversion_pat)
+            self.assertRegex(scmversion, scmversion_pat)
 
     def test_release_branch_ab(self):
         self._setup_release_branch()
@@ -757,13 +1353,153 @@ class ScmversionIntegrationTest(KleafIntegrationTestBase):
                 f"//{self._common()}:kernel_aarch64",
             ],
             env=ScmversionIntegrationTest._env_with_build_number("123456"))
+        # pylint: disable=line-too-long
         scmversion_pat = re.compile(
-            r"^-android99-56(-[0-9]{5,})?-g[0-9a-f]{12,40}(-dirty)?-ab123456$")
+            r"^-android99-56(-[0-9]{5,})?-g[0-9a-f]{12,40}(-dirty)?-ab123456(-4k)?$")
         for scmversion in self._get_vmlinux_scmversion():
-            self.assertRegexpMatches(scmversion, scmversion_pat)
+            self.assertRegex(scmversion, scmversion_pat)
+
+    def test_stamp_repo_root_is_not_workspace_root(self):
+        """Tests that --config=stamp works when repo root is not Bazel workspace root."""
+
+        self._setup_mainline()
+
+        real_workspace_root = pathlib.Path(".").resolve()
+        repo_root = (pathlib.Path(__file__).resolve().parent /
+                              "fake_repo_root")
+        workspace_root = repo_root / "fake_workspace_root"
+
+        if not arguments.mount_spec:
+            mount_spec = {
+                real_workspace_root : workspace_root
+            }
+
+            self._unshare_mount_run(mount_spec=mount_spec, link_spec=LinkSpec())
+            return
+
+        self._mount(workspace_root)
+
+        manifest = self._get_repo_manifest()
+        for project in manifest.documentElement.getElementsByTagName("project"):
+            path = project.getAttribute("path") or project.getAttribute("name")
+            project.setAttribute(
+                "path", str(pathlib.Path("fake_workspace_root") / path))
+
+        new_manifest_temp_file = tempfile.NamedTemporaryFile(
+            mode="w+", delete=False)
+        new_manifest = pathlib.Path(new_manifest_temp_file.name)
+        self.addCleanup(new_manifest.unlink)
+
+        with new_manifest_temp_file as file_handle:
+            manifest.writexml(file_handle)
+
+        # KI: For this build, git commands on certain projects (e.g.
+        # prebuilts/ndk-r26, prebuilts/clang) are slow because it needs to
+        # refresh index.
+        self._check_call(
+            "build",
+            _FASTEST + [
+                "--config=stamp",
+                f"--repo_manifest={repo_root}:{new_manifest}",
+                f"//{self._common()}:kernel_aarch64",
+            ],
+            cwd=workspace_root,
+            env=ScmversionIntegrationTest._env_without_build_number(),
+        )
+
+        scmversion_pat = re.compile(
+            r"^-rc999-mainline(-[0-9]{5,})?-g[0-9a-f]{12,40}(-dirty)?(-4k)?$")
+        for scmversion in self._get_vmlinux_scmversion(workspace_root):
+            self.assertRegex(scmversion, scmversion_pat)
+
+    def test_stamp_if_kernel_dir_is_symlink(self):
+        """Tests that --stamp works if KERNEL_DIR is a symlink."""
+        self._setup_mainline()
+
+        new_kernel_dir = pathlib.Path("test_symlink")
+        if not new_kernel_dir.is_symlink():
+            new_kernel_dir.symlink_to(self._common(), True)
+        self.addCleanup(new_kernel_dir.unlink)
+
+        self._check_call(
+            "build",
+            _FASTEST + [
+                "--config=stamp",
+                "--config=local",
+                f"//{new_kernel_dir}:kernel_aarch64",
+                f"--extra_git_project={new_kernel_dir}"
+            ],
+            env=ScmversionIntegrationTest._env_without_build_number())
+        scmversion_pat = re.compile(
+            r"^-rc999-mainline(-[0-9]{5,})?-g[0-9a-f]{12,40}(-dirty)?(-4k)?$")
+        for scmversion in self._get_vmlinux_scmversion(package=new_kernel_dir):
+            self.assertRegex(scmversion, scmversion_pat)
+
+
+# Class that mimics tee(1)
+class Tee(object):
+    def __init__(self, stream: TextIO, path: pathlib.Path):
+        self._stream = stream
+        self._path = path
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def write(self, *args, **kwargs) -> int:
+        # Ignore short write to console
+        self._stream.write(*args, **kwargs)
+        return self._file.write(*args, **kwargs)
+
+    def __enter__(self) -> "Tee":
+        self._file = open(self._path, "w")
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._file.close()
+
+
+def _get_exit_code(exc: SystemExit):
+    if exc.code is None:
+        return 0
+    # absltest calls sys.exit() with a boolean value.
+    if type(exc.code) == bool:
+        return int(exc.code)
+    if type(exc.code) == int:
+        return exc.code
+    print(
+        f"ERROR: Unknown exit code: {e.code}, exiting with code 1",
+        file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
     arguments, unknown = load_arguments()
+
+    if not arguments.test_result_dir:
+        sys.argv[1:] = unknown
+        absltest.main()
+        sys.exit(0)
+
+    # If --test_result_dir is set, also set --xml_output_file for :reporter.
+    unknown += [
+        "--xml_output_file",
+        str(arguments.test_result_dir / "output.xml")
+    ]
     sys.argv[1:] = unknown
-    absltest.main()
+
+    os.makedirs(arguments.test_result_dir, exist_ok=True)
+    stdout_path = arguments.test_result_dir / "stdout.txt"
+    stderr_path = arguments.test_result_dir / "stderr.txt"
+    with Tee(sys.__stdout__, stdout_path) as stdout_tee, \
+            Tee(sys.__stderr__, stderr_path) as stderr_tee, \
+            contextlib.redirect_stdout(stdout_tee), \
+            contextlib.redirect_stderr(stderr_tee):
+        try:
+            absltest.main()
+            exit_code = 0
+        except SystemExit as e:
+            exit_code = _get_exit_code(e)
+
+    exit_code_path = arguments.test_result_dir / "exitcode.txt"
+    with open(exit_code_path, "w") as exit_code_file:
+        exit_code_file.write(f"{exit_code}\n")

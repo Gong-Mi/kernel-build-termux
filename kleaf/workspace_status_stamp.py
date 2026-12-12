@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import collections
 import dataclasses
 import json
 import logging
@@ -20,10 +21,12 @@ import pathlib
 import shutil
 import subprocess
 import sys
+from typing import Iterable
 import xml.dom.minidom
 import xml.parsers.expat
 
 _FAKE_KERNEL_VERSION = "99.99.99"
+_FIXED_WORKSPACE_STATUS_FILE = "workspace_status.json"
 
 
 @dataclasses.dataclass
@@ -32,16 +35,20 @@ class PathCollectible(object):
     path: pathlib.Path
 
     def collect(self) -> str:
-        return NotImplementedError
+        raise NotImplementedError
 
 
 @dataclasses.dataclass
 class PathPopen(PathCollectible):
     """Consists of a path and the result of a subprocess."""
     popen: subprocess.Popen
+    result: str | None = None
 
     def collect(self) -> str:
-        return collect(self.popen)
+        if self.result is not None:
+            return self.result
+        self.result = collect(self.popen)
+        return self.result
 
 
 @dataclasses.dataclass
@@ -53,7 +60,7 @@ class PresetResult(PathCollectible):
         return self.result
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(kw_only=True)
 class LocalversionResult(PathPopen):
     """Consists of results of localversion."""
     removed_prefix: str | None
@@ -66,6 +73,20 @@ class LocalversionResult(PathPopen):
         if self.suffix:
             ret += self.suffix
         return ret
+
+
+def load_attribute_from_json[T](json_file: pathlib.Path, attr_name: str, attr_type: type[T]) \
+        -> T | None:
+    """Returns value of attribute of given type from json file."""
+    if json_file.is_file():
+        json_file_content = json.loads(json_file.read_text())
+        if value := json_file_content.get(attr_name):
+            if not isinstance(value, attr_type):
+                logging.error("'%s' in %s is not of type %s: %s",
+                              attr_name, json_file, attr_type, value)
+                sys.exit(1)
+            return value
+    return None
 
 
 def get_localversion_from_script(bin: pathlib.Path | None, project: pathlib.Path, *args) \
@@ -149,63 +170,79 @@ def get_localversion_from_git(project: pathlib.Path) -> PathCollectible | None:
     )
 
 
+def _find_repo(curdir: pathlib.Path) -> pathlib.Path | None:
+    """Find repo installation."""
+    while curdir.parent != curdir:  # is not root
+        maybe_dot_repo = curdir / ".repo"
+        if maybe_dot_repo.is_dir():
+            return curdir
+        curdir = curdir.parent
+    return None
+
+
 def list_projects() -> list[pathlib.Path]:
     """Lists projects in the repository.
 
     Returns:
-        a list of projects in the repository.
+        a list of Git projects relative to CWD.
     """
-    if "KLEAF_REPO_MANIFEST" in os.environ:
-        with open(os.environ["KLEAF_REPO_MANIFEST"]) as repo_prop_file:
-            return parse_repo_manifest(repo_prop_file.read())
+    repo_root_s, repo_manifest = os.environ.get("KLEAF_REPO_MANIFEST", ":").split(":")
+    if repo_root_s:
+        repo_root = pathlib.Path(repo_root_s).resolve()
+    else:
+        repo_root = _find_repo(pathlib.Path(".").resolve())
+
+    if not repo_root:
+        logging.warning("Unable to determine repo root. Please specify --repo_manifest.")
+        return []
+
+    if repo_manifest:
+        with open(repo_manifest) as repo_manifest_file:
+            return parse_repo_manifest(repo_root, repo_manifest_file.read())
 
     try:
-        output = subprocess.check_output(["repo", "list", "-f"], text=True)
-        return parse_repo_list(output)
+        output = subprocess.check_output(["repo", "manifest", "-r"], text=True)
+        return parse_repo_manifest(repo_root, output)
     except (subprocess.SubprocessError, FileNotFoundError) as e:
-        logging.warning("Unable to execute repo list -f: %s", e)
+        logging.warning("Unable to execute repo manifest -r: %s", e)
         return []
 
 
-def parse_repo_manifest(manifest: str) -> list[pathlib.Path]:
+def parse_repo_manifest(repo_root: pathlib.Path, manifest: str) \
+        -> list[pathlib.Path]:
     """Parses a repo manifest file.
 
     Returns:
         a list of paths to all projects in the repository.
     """
+    kleaf_repo_dir = pathlib.Path(".").resolve()
     try:
         dom = xml.dom.minidom.parseString(manifest)
     except xml.parsers.expat.ExpatError as e:
         logging.error("Unable to parse repo manifest: %s", e)
         return []
     projects = dom.documentElement.getElementsByTagName("project")
-    # https://gerrit.googlesource.com/git-repo/+/master/docs/manifest-format.md#element-project
-    return [
-        pathlib.Path(proj.getAttribute("path") or proj.getAttribute("name"))
-        for proj in projects
-    ]
-
-
-def parse_repo_list(repo_list: str) -> list[pathlib.Path]:
-    """Parses the result of `repo list -f`.
-
-    Returns:
-        a list of paths to all projects in the repository.
-    """
-    workspace = pathlib.Path(".").absolute()
-    paths = []
-    for line in repo_list.splitlines():
-        line = line.strip()
-        if not line or ":" not in line:
-            continue
-        proj = pathlib.Path(line.split(":", 2)[0].strip())
-        if proj.is_relative_to(workspace):
-            paths.append(proj.relative_to(workspace))
-        else:
-            logging.info(
-                "Ignoring project %s because it is not under the Bazel workspace",
-                proj)
-    return paths
+    ret = list[pathlib.Path]()
+    for project in projects:
+        # https://gerrit.googlesource.com/git-repo/+/master/docs/manifest-format.md#element-project
+        path_below_repo = pathlib.Path(project.getAttribute("path") or
+                                       project.getAttribute("name"))
+        candidate_paths = [path_below_repo]
+        for linkfile in project.getElementsByTagName("linkfile"):
+            if linkfile.getAttribute("src") == ".":
+                dest = linkfile.getAttribute("dest")
+                if dest:
+                    candidate_paths.append(pathlib.Path(dest))
+        matched = False
+        for candidate in candidate_paths:
+            realpath = repo_root / candidate
+            if realpath.is_relative_to(kleaf_repo_dir):
+                ret.append(realpath.relative_to(kleaf_repo_dir))
+                matched = True
+        if not matched:
+            logging.warning("Skipping project %s because it is not below %s",
+                            repo_root / path_below_repo, kleaf_repo_dir)
+    return ret
 
 
 def collect(popen_obj: subprocess.Popen) -> str:
@@ -230,16 +267,77 @@ class Stamp(object):
             "KLEAF_IGNORE_MISSING_PROJECTS") == "true"
         self.use_kleaf_localversion = os.environ.get(
             "KLEAF_USE_KLEAF_LOCALVERSION") == "true"
+
+        self.bzlmod_mapping = self._init_bzlmod_mapping()
+
         self.projects = list_projects()
+        extra_git_project_env_var = os.environ.get("KLEAF_EXTRA_GIT_PROJECTS")
+        if extra_git_project_env_var:
+            self.projects.extend(pathlib.Path(value) for value in
+                                 extra_git_project_env_var.split(":"))
+
         self.init_for_dot_source_date_epoch_dir()
 
+    def _init_bzlmod_mapping(self) -> dict[pathlib.Path, pathlib.Path]:
+        """Returns value for self.bzlmod_mapping.
+
+        Key: source path relative to the workspace (e.g. external/kleaf)
+        Value: set of source paths relative to the execroot.
+            (e.g. {external/kleaf~})
+        """
+        output_base_s = os.environ.get("KLEAF_OUTPUT_BASE")
+        if not output_base_s:
+            return {}
+        output_base = pathlib.Path(output_base_s)
+
+        # Implementation note: We use absolute() instead of resolve() to handle
+        # the edge cases for symlinks. That is, for symlinks, we use the
+        # absolute path, not the realpath.
+
+        abs_workspace = pathlib.Path().absolute()
+        ret = collections.defaultdict(set)
+        for child in (output_base / "external").iterdir():
+            if not child.is_dir():
+                # Skip marker files
+                continue
+            if not child.is_symlink():
+                # Skip this child. This is e.g. a `new_local_repository`,
+                # so it isn't a symlink below the output_base.
+                continue
+            # For repositories that aren't present, Bazel did not fetch it,
+            # indicating that it is not a dependency of the currently requested
+            # target. Hence there is no point reading Git metadata from it.
+
+            # For the repositories that are present, create workspace_rel ->
+            # external/<canonical name> mapping.
+            # We create an entry for EACH workspace_rel along the symlink chain
+            # until we hit the destination. This is to cover project symlinks
+            # in the source tree.
+            execroot_rel = child.relative_to(output_base)
+            while child.is_symlink():
+                abs_link_dest = child.readlink().absolute()
+                if abs_link_dest.is_relative_to(abs_workspace):
+                    ret[abs_link_dest.relative_to(abs_workspace)].add(
+                        execroot_rel)
+                child = child.readlink()
+        return ret
+
     def init_for_dot_source_date_epoch_dir(self) -> None:
+        kleaf_repo_dir = pathlib.Path(".").resolve()
         self.kernel_dir = pathlib.Path(".source_date_epoch_dir").resolve()
         if not self.kernel_dir.is_dir():
             self.kernel_dir = None
         if self.kernel_dir:
-            self.kernel_rel = self.kernel_dir.relative_to(
-                pathlib.Path(".").resolve())
+            if self.kernel_dir.is_relative_to(kleaf_repo_dir):
+                self.kernel_rel = self.kernel_dir.relative_to(kleaf_repo_dir)
+            elif os.path.islink(".source_date_epoch_dir"):
+                link_target = kleaf_repo_dir / os.readlink(".source_date_epoch_dir")
+                if link_target.is_dir() and link_target.is_relative_to(kleaf_repo_dir):
+                    self.kernel_rel = link_target.relative_to(kleaf_repo_dir)
+                else:
+                    self.kernel_dir = None
+            else:
+                self.kernel_dir = None
 
         self.find_setlocalversion()
 
@@ -305,13 +403,19 @@ class Stamp(object):
 
             path_popen = self.get_localversion(project)
             if path_popen:
-                scmversion_map[project] = path_popen
+                for execroot_rel in self.get_execroot_rel_paths(project):
+                    scmversion_map[execroot_rel] = path_popen
 
         return scmversion_map
 
     def get_localversion(self, project: pathlib.Path) -> PathCollectible | None:
         if not self.use_kleaf_localversion:
             return get_localversion_from_script(self.setlocalversion, project)
+
+        if (scmversion := load_attribute_from_json(
+            project / _FIXED_WORKSPACE_STATUS_FILE, "SCMVERSION", str
+        )) is not None:
+            return PresetResult(project, scmversion)
 
         return get_localversion_from_git(project)
 
@@ -348,15 +452,22 @@ class Stamp(object):
         if self.ignore_missing_projects:
             all_projects = filter(pathlib.Path.is_dir, all_projects)
 
-        return {
-            proj: self.async_get_source_date_epoch(proj)
-            for proj in all_projects
-        }
+        ret = {}
+        for proj in all_projects:
+            for execroot_rel in self.get_execroot_rel_paths(proj):
+                ret[execroot_rel] = self.async_get_source_date_epoch(proj)
+        return ret
 
     def async_get_source_date_epoch(self, rel_path: pathlib.Path) -> PathCollectible:
         env_val = os.environ.get("SOURCE_DATE_EPOCH")
         if env_val:
             return PresetResult(rel_path, env_val)
+
+        if (source_date_epoch := load_attribute_from_json(
+            rel_path / _FIXED_WORKSPACE_STATUS_FILE, "SOURCE_DATE_EPOCH", int
+        )) is not None:
+            return PresetResult(rel_path, f"{source_date_epoch}")
+
         if shutil.which("git"):
             args = [
                 "git", "-C",
@@ -365,6 +476,53 @@ class Stamp(object):
             popen = subprocess.Popen(args, text=True, stdout=subprocess.PIPE)
             return PathPopen(rel_path, popen)
         return PresetResult(rel_path, "0")
+
+    def get_execroot_rel_paths(self, project: pathlib.Path) -> \
+            Iterable[pathlib.Path]:
+        """Returns all possible paths of the project within the execroot.
+
+        Args:
+            project: path to the Git project, relative to the workspace."""
+        candidates = [
+            (workspace_rel_path, canonical)
+            for workspace_rel_path, canonical in self.bzlmod_mapping.items()
+            if project.is_relative_to(workspace_rel_path)]
+        if not candidates:
+            if project.parts[0] == "external":
+                # For --nosource_date_epoch_fix, keep the external/ path so the
+                # hack in build_utils.sh works
+                if "KLEAF_OUTPUT_BASE" not in os.environ and \
+                    len(project.parts) >= 2 and project.parts[1] == "kleaf":
+                        return (project,)
+
+                # These Git projects aren't available in the execroot because
+                # `//external` is not a valid package under the root repository,
+                # and these Git projects may be one of the following:
+                # - It is not a Bazel module or Bazel external repository
+                # - It is a Bazel module or Bazel external repository, but not
+                #   fetched.
+                # Hence, we should skip them to not provide false information.
+                return ()
+
+            # Regular source projects (packages in the root repository)
+            # show up directly in the execroot.
+            # Example: private/<manufacturer_name>/<device_name>
+            return (project,)
+
+        # Get the tuple in candidates that has the most specific
+        #   workspace_rel_path. This is to handle potential Git submodules.
+        sorted_candidates = sorted(candidates,
+                                   key=lambda x: len(x[0].parts), reverse=True)
+        workspace_rel_path, canonical_paths = sorted_candidates[0]
+
+        # Example:
+        #  project: external/kleaf/external/toybox
+        #  workspace_rel_path: external/kleaf
+        #  canonical_paths: {external/kleaf~, external/kleaf2~}
+        # Return: {external/kleaf~/external/toybox,
+        #          external/kleaf2~/external/toybox}
+        return {canonical / (project.relative_to(workspace_rel_path))
+                for canonical in canonical_paths}
 
     def collect_map(
         self,

@@ -1,5 +1,7 @@
 # Debugging Kleaf
 
+[TOC]
+
 ## Debugging Options
 
 This is a non exhaustive list of options to help debugging compilation issues:
@@ -12,14 +14,14 @@ This is a non exhaustive list of options to help debugging compilation issues:
     *   `--debug_print_scripts`: Prints the content of the (generated) command
         scripts during rule execution.
 
-    *   `--debug_cache_dir_conflict={detect,resolve}`: Attempt to detect or
-        resolve any conflicts if multiple actions uses the same subdirectory
-        within `--cache_dir` simultaneously.
-
 *   Customise Kbuild:
 
-    *   `--debug_make_verbosity`: Controls verbosity of `make` executions `E
-        (default) = Error, I = Info, D = Debug`
+    *   `--debug_make_verbosity`: Controls verbosity of `make` executions.
+        *   `E` (default): Only print errors (`make -s`)
+        *   `I`: print brief description of make targets being built (`make`)
+        *   `D`: print full commands (`make V=1`)
+        *   `V`: print the reason for the rebuild of each make target
+            (`make V=2`)
 
     *   `--debug_modpost_warn`: Sets
         [`KBUILD_MODPOST_WARN=1`](https://www.kernel.org/doc/html/latest/kbuild/kbuild.html#kbuild-modpost-warn).
@@ -56,11 +58,33 @@ development cycle. Usually, these flags should not be set on a release build.
 *   `--nokmi_symbol_list_violations_check`: Disable KMI symbol list violations
     check.
 
+**NOTE**: In addition to `--nokmi_symbol_list_strict_mode` and
+`--nokmi_symbol_list_violations_check` the following list of
+[predefined flags](kernel_config.md#other-pre_defined-flags) also skip the
+symbol list and symbol list violations checks (`--notrim`, `--debug`, `--gcov`,
+`--k*san`, `--kgdb`, `--kcov`).
+
 ## Debugging incremental build issues
 
 Incremental build issues refers to issues where actions are executed in an
 incremental build, but you do not expect them to be executed, or the reverse.
 
+You can use the native Bazel command line flags `--explain=<file>` and
+`--verbose_explanations` to understand why an action is re-executed in an
+incremental build. For example:
+
+```shell
+tools/bazel build --explain=/tmp/explain.txt --verbose_explanations \
+  //common-modules/virtual-device:x86_64/goldfish_drivers/goldfish_pipe
+```
+
+This produces text like below in `explain.txt`:
+
+```
+Executing action 'Creating build environment (lto=default;notrim) @@//common:kernel_x86_64_env': One of the files has changed.
+```
+
+To understand which input files to the action has changed, see below.
 For example, if you are debugging why
 `//common-modules/virtual-device:x86_64/goldfish_drivers/goldfish_pipe` is
 rebuilt after you change a core kernel file, you may execute the following:
@@ -82,8 +106,9 @@ $ build/kernel/kleaf/analysis/inputs.py -- "${FLAGS}" \
 # Change a core kernel file, e.g.
 $ echo >> common/kernel/sched/core.c
 
-# Build again
-$ tools/bazel build "${FLAGS}" //common-modules/virtual-device:x86_64/goldfish_drivers/goldfish_pipe
+# Build again with explanations
+$ tools/bazel build "${FLAGS}" --explain=/tmp/explain.txt --verbose_explanations \
+  //common-modules/virtual-device:x86_64/goldfish_drivers/goldfish_pipe
 
 # Record hashes of all input files to the action
 $ build/kernel/kleaf/analysis/inputs.py -- "${FLAGS}" \
@@ -145,3 +170,43 @@ struct(module_outs_file = <source file file/kernel_aarch64_modules>, modules_sta
 ...
 
 ```
+
+## Reproducing sandboxed commands
+
+Sometimes you need to reproduce commands that was exectuted in hermetic sandbox
+environment, for example, to catch a bug in compiler. Then you may follow these
+approximate steps:
+
+1. Run `tools/bazel build --debug_make_verbosity=D --debug_print_scripts
+   --sandbox_debug //common:kernel_aarch64`. These options will print out all
+   executed commands and preserve sandbox environment.
+2. Run `find out -name 'command.log'` and open log in your favorite text editor.
+   This log have the same contents as stdout and stderr of Bazel invocation.
+3. Find in log for example `drivers/net/usb/usbnet.o` to get corresponding
+   compiler invocation.
+4. Search *up* for `Run this command to start an interactive shell in an
+   identical sandboxed environment`. There may be multiple sandboxed
+   environments, you need to find the closest one before the interesting
+   command.
+5. Search *down* from here for `+ export PATH=`. Plus sign is important, it will
+   show an actual path to hermetic toolchain with expanded variables.
+6. Run commands from step 4 to get into sandboxed environment, then from step 5
+   to have toolchain binaries in your path, and then from step 3 to reproduce
+   compiler invocation.
+
+## Checking if Rust is available
+
+To check `make rustavailable`, run the following:
+
+```
+tools/bazel build --output_groups=rustavailable //common:kernel_aarch64
+```
+
+If Rust is available, you should see:
+
+```
+INFO: From Checking rustavailable:
+Rust is available!
+```
+
+Otherwise, a build error is raised indicating why is Rust not available.

@@ -1,7 +1,7 @@
-# `build.sh` Build configs
+# Build configs
 
 This document provides reference to the Bazel equivalent or alternative for
-build configs that `build.sh` and `build_abi.sh` supports.
+the legacy build configs.
 
 For build configs with a Bazel equivalent / alternative, a code snippet and a
 link to the [documentation for all rules] is provided. You may look up the
@@ -20,81 +20,88 @@ text _"Not used in Bazel."_ is displayed.
 For build configs that are not supported, the text
 _"Not supported"_ is displayed. Contact [owners](../OWNERS) if you need support.
 
-## Table of contents
+[TOC]
 
-* [`BUILD_CONFIG`](#build_config)
-* [`BUILD_CONFIG_FRAGMENTS`](#build_config_fragments)
-* [`FAST_BUILD`](#fast_build)
-* [`OUT_DIR`](#out_dir)
-* [`DIST_DIR`](#dist_dir)
-* [`MAKE_GOALS`](#make_goals)
-* [`EXT_MODULES`](#ext_modules)
-* [`EXT_MODULES_MAKEFILE`](#ext_modules_makefile)
-* [`KCONFIG_EXT_PREFIX`](#kconfig_ext_prefix)
-* [`UNSTRIPPED_MODULES`](#unstripped_modules)
-* [`COMPRESS_UNSTRIPPED_MODULES`](#compress_unstripped_modules)
-* [`COMPRESS_MODULES`](#compress_modules)
-* [`LD`](#ld)
-* [`HERMETIC_TOOLCHAIN`](#hermetic_toolchain)
-* [`ADDITIONAL_HOST_TOOLS`](#additional_host_tools)
-* [`ABI_DEFINITION`](#abi_definition)
-* [`KMI_SYMBOL_LIST`](#kmi_symbol_list)
-* [`ADDITIONAL_KMI_SYMBOL_LISTS`](#additional_kmi_symbol_lists)
-* [`KMI_ENFORCED`](#kmi_enforced)
-* [`GENERATE_VMLINUX_BTF`](#generate_vmlinux_btf)
-* [`SKIP_MRPROPER`](#skip_mrproper)
-* [`SKIP_DEFCONFIG`](#skip_defconfig)
-* [`SKIP_IF_VERSION_MATCHES`](#skip_if_version_matches)
-* [`PRE_DEFCONFIG_CMDS`](#pre_defconfig_cmds)
-* [`POST_DEFCONFIG_CMDS`](#post_defconfig_cmds)
-* [`POST_KERNEL_BUILD_CMDS`](#post_kernel_build_cmds)
-* [`LTO`](#lto)
-* [`TAGS_CONFIG`](#tags_config)
-* [`IN_KERNEL_MODULES`](#in_kernel_modules)
-* [`SKIP_EXT_MODULES`](#skip_ext_modules)
-* [`DO_NOT_STRIP_MODULES`](#do_not_strip_modules)
-* [`EXTRA_CMDS`](#extra_cmds)
-* [`DIST_CMDS`](#dist_cmds)
-* [`SKIP_CP_KERNEL_HDR`](#skip_cp_kernel_hdr)
-* [`BUILD_BOOT_IMG`](#build_boot_img)
-* [`BUILD_VENDOR_BOOT_IMG`](#build_vendor_boot_img)
-* [`SKIP_VENDOR_BOOT`](#skip_vendor_boot)
-* [`VENDOR_RAMDISK_CMDS`](#vendor_ramdisk_cmds)
-* [`SKIP_UNPACKING_RAMDISK`](#skip_unpacking_ramdisk)
-* [`AVB_SIGN_BOOT_IMG`](#avb_sign_boot_img)
-* [`AVB_BOOT_PARTITION_SIZE`](#avb_boot_partition_size)
-* [`AVB_BOOT_KEY`](#avb_boot_key)
-* [`AVB_BOOT_ALGORITHM`](#avb_boot_algorithm)
-* [`AVB_BOOT_PARTITION_NAME`](#avb_boot_partition_name)
-* [`BUILD_INITRAMFS`](#build_initramfs)
-* [`MODULES_OPTIONS`](#modules_options)
-* [`MODULES_ORDER`](#modules_order)
-* [`GKI_MODULES_LIST`](#gki_modules_list)
-* [`VENDOR_DLKM_ETC_FILES`](#vendor_dlkm_etc_files)
-* [`VENDOR_DLKM_FS_TYPE`](#vendor_dlkm_fs_type)
-* [`VENDOR_DLKM_MODULES_LIST`](#vendor_dlkm_modules_list)
-* [`VENDOR_DLKM_MODULES_BLOCKLIST`](#vendor_dlkm_modules_blocklist)
-* [`VENDOR_DLKM_PROPS`](#vendor_dlkm_props)
-* [`SYSTEM_DLKM_FS_TYPE`](#system_dlkm_fs_type)
-* [`SYSTEM_DLKM_MODULES_LIST`](#system_dlkm_modules_list)
-* [`SYSTEM_DLKM_MODULES_BLOCKLIST`](#system_dlkm_modules_blocklist)
-* [`SYSTEM_DLKM_PROPS`](#system_dlkm_props)
-* [`LZ4_RAMDISK`](#lz4_ramdisk)
-* [`LZ4_RAMDISK_COMPRESS_ARGS`](#lz4_ramdisk_compress_args)
-* [`TRIM_NONLISTED_KMI`](#trim_nonlisted_kmi)
-* [`KMI_SYMBOL_LIST_STRICT_MODE`](#kmi_symbol_list_strict_mode)
-* [`KMI_STRICT_MODE_OBJECTS`](#kmi_strict_mode_objects)
-* [`GKI_DIST_DIR`](#gki_dist_dir)
-* [`GKI_BUILD_CONFIG`](#gki_build_config)
-* [`GKI_PREBUILTS_DIR`](#gki_prebuilts_dir)
-* [`BUILD_DTBO_IMG`](#build_dtbo_img)
-* [`DTS_EXT_DIR`](#dts_ext_dir)
-* [`BUILD_GKI_CERTIFICATION_TOOLS`](#build_gki_certification_tools)
-* [`BUILD_VENDOR_KERNEL_BOOT`](#build_vendor_kernel_boot)
-* [`MKBOOTIMG_PATH`](#mkbootimg_path)
-* [`BUILD_GKI_ARTIFACTS`](#build_gki_artifacts)
-* [`GKI_KERNEL_CMDLINE`](#gki_kernel_cmdline)
-* [`KMI_SYMBOL_LIST_ADD_ONLY`](#kmi_symbol_list_add_only)
+- [Build configs](#build-configs)
+  - [BUILD\_CONFIG](#build_config)
+  - [BUILD\_CONFIG\_FRAGMENTS](#build_config_fragments)
+  - [FAST\_BUILD](#fast_build)
+  - [KERNEL\_DIR](#kernel_dir)
+  - [OUT\_DIR](#out_dir)
+  - [DIST\_DIR](#dist_dir)
+  - [MAKE\_GOALS](#make_goals)
+  - [EXT\_MODULES](#ext_modules)
+  - [EXT\_MODULES\_MAKEFILE](#ext_modules_makefile)
+  - [KCONFIG\_EXT\_PREFIX](#kconfig_ext_prefix)
+  - [UNSTRIPPED\_MODULES](#unstripped_modules)
+  - [COMPRESS\_UNSTRIPPED\_MODULES](#compress_unstripped_modules)
+  - [COMPRESS\_MODULES](#compress_modules)
+  - [LD](#ld)
+  - [HERMETIC\_TOOLCHAIN](#hermetic_toolchain)
+  - [ADDITIONAL\_HOST\_TOOLS](#additional_host_tools)
+  - [ABI\_DEFINITION](#abi_definition)
+  - [KMI\_SYMBOL\_LIST](#kmi_symbol_list)
+  - [ADDITIONAL\_KMI\_SYMBOL\_LISTS](#additional_kmi_symbol_lists)
+  - [KMI\_ENFORCED](#kmi_enforced)
+  - [GENERATE\_VMLINUX\_BTF](#generate_vmlinux_btf)
+  - [SKIP\_MRPROPER](#skip_mrproper)
+  - [SKIP\_DEFCONFIG](#skip_defconfig)
+  - [SKIP\_IF\_VERSION\_MATCHES](#skip_if_version_matches)
+  - [DEFCONFIG](#defconfig)
+  - [PRE\_DEFCONFIG\_CMDS](#pre_defconfig_cmds)
+  - [FRAGMENT\_CONFIG](#fragment_config)
+  - [POST\_DEFCONFIG\_CMDS](#post_defconfig_cmds)
+  - [POST\_KERNEL\_BUILD\_CMDS](#post_kernel_build_cmds)
+  - [LTO](#lto)
+  - [TAGS\_CONFIG](#tags_config)
+  - [IN\_KERNEL\_MODULES](#in_kernel_modules)
+  - [SKIP\_EXT\_MODULES](#skip_ext_modules)
+  - [DO\_NOT\_STRIP\_MODULES](#do_not_strip_modules)
+  - [EXTRA\_CMDS](#extra_cmds)
+  - [DIST\_CMDS](#dist_cmds)
+  - [SKIP\_CP\_KERNEL\_HDR](#skip_cp_kernel_hdr)
+  - [BUILD\_BOOT\_IMG](#build_boot_img)
+  - [BUILD\_VENDOR\_BOOT\_IMG](#build_vendor_boot_img)
+  - [SKIP\_VENDOR\_BOOT](#skip_vendor_boot)
+  - [VENDOR\_RAMDISK\_CMDS](#vendor_ramdisk_cmds)
+  - [SKIP\_UNPACKING\_RAMDISK](#skip_unpacking_ramdisk)
+  - [AVB\_SIGN\_BOOT\_IMG](#avb_sign_boot_img)
+  - [AVB\_BOOT\_PARTITION\_SIZE](#avb_boot_partition_size)
+  - [AVB\_BOOT\_KEY](#avb_boot_key)
+  - [AVB\_BOOT\_ALGORITHM](#avb_boot_algorithm)
+  - [AVB\_BOOT\_PARTITION\_NAME](#avb_boot_partition_name)
+  - [BUILD\_INITRAMFS](#build_initramfs)
+  - [MODULES\_OPTIONS](#modules_options)
+  - [MODULES\_ORDER](#modules_order)
+  - [GKI\_MODULES\_LIST](#gki_modules_list)
+  - [VENDOR\_DLKM\_FS\_TYPE](#vendor_dlkm_fs_type)
+  - [VENDOR\_DLKM\_ETC\_FILES](#vendor_dlkm_etc_files)
+  - [VENDOR\_DLKM\_MODULES\_LIST](#vendor_dlkm_modules_list)
+  - [VENDOR\_DLKM\_MODULES\_BLOCKLIST](#vendor_dlkm_modules_blocklist)
+  - [VENDOR\_DLKM\_PROPS](#vendor_dlkm_props)
+  - [SYSTEM\_DLKM\_FS\_TYPE](#system_dlkm_fs_type)
+  - [SYSTEM\_DLKM\_MODULES\_LIST](#system_dlkm_modules_list)
+  - [SYSTEM\_DLKM\_MODULES\_BLOCKLIST](#system_dlkm_modules_blocklist)
+  - [SYSTEM\_DLKM\_PROPS](#system_dlkm_props)
+  - [LZ4\_RAMDISK](#lz4_ramdisk)
+  - [LZ4\_RAMDISK\_COMPRESS\_ARGS](#lz4_ramdisk_compress_args)
+  - [TRIM\_NONLISTED\_KMI](#trim_nonlisted_kmi)
+  - [KMI\_SYMBOL\_LIST\_STRICT\_MODE](#kmi_symbol_list_strict_mode)
+  - [KMI\_STRICT\_MODE\_OBJECTS](#kmi_strict_mode_objects)
+  - [GKI\_DIST\_DIR](#gki_dist_dir)
+  - [GKI\_BUILD\_CONFIG](#gki_build_config)
+  - [GKI\_PREBUILTS\_DIR](#gki_prebuilts_dir)
+  - [BUILD\_DTBO\_IMG](#build_dtbo_img)
+  - [DTS\_EXT\_DIR](#dts_ext_dir)
+  - [BUILD\_GKI\_CERTIFICATION\_TOOLS](#build_gki_certification_tools)
+  - [BUILD\_VENDOR\_KERNEL\_BOOT](#build_vendor_kernel_boot)
+  - [MKBOOTIMG\_PATH](#mkbootimg_path)
+  - [BUILD\_GKI\_ARTIFACTS](#build_gki_artifacts)
+  - [GKI\_KERNEL\_CMDLINE](#gki_kernel_cmdline)
+  - [KBUILD\_SYMTYPES](#kbuild_symtypes)
+  - [KMI\_SYMBOL\_LIST\_ADD\_ONLY](#kmi_symbol_list_add_only)
+  - [KCFLAGS](#kcflags)
+  - [VENDOR\_BOOTCONFIG](#vendor_bootconfig)
 
 ## BUILD\_CONFIG
 
@@ -118,8 +125,7 @@ Not used in Bazel. Alternatives:
 
 You may disable LTO or use thin LTO; see [`LTO`](#LTO).
 
-You may use `--config=fast` to build faster. Note
-that this is **NOT** equivalent to `FAST_BUILD=1 build/build.sh`.
+You may use `--config=fast` to build faster.
 See [fast.md](fast.md) for details.
 
 You may build just the kernel binary and GKI modules, without headers and
@@ -128,6 +134,22 @@ installing modules by building the `kernel_build` target, e.g.
 ```shell
 $ bazel build //common:kernel_aarch64
 ```
+
+## KERNEL\_DIR
+
+```python
+kernel_build(makefile = ...)
+```
+
+If you set `KERNEL_DIR=common` in your build config, set
+`makefile = "//common:Makefile"` instead.
+
+If you did not set `KERNEL_DIR` in your build config, then set `kernel_dir` to
+the `Makefile` next to the build config file.
+
+If your use case is different from any of the above, or you would like to
+understand the mechanics of this attribute, see
+[kernel_build.makefile](api_reference/kernel.md#kernel_build-makefile).
 
 ## OUT\_DIR
 
@@ -140,13 +162,13 @@ You may customize [`DIST_DIR`](#dist_dir). See below.
 You may specify it statically with
 
 ```python
-copy_to_dist_dir(dist_dir=...)
+pkg_install(destdir=...)
 ```
 
-You may override it in the command line with `--dist_dir`:
+You may override it in the command line with `--destdir`:
 
 ```shell
-$ bazel run ..._dist -- --dist_dir=...
+$ bazel run ..._dist -- --destdir=...
 ```
 
 See [documentation for all rules].
@@ -209,15 +231,8 @@ Not supported. Contact [owners](../OWNERS) if you need support for this config.
 
 ## LD
 
-Not used in Bazel. Alternatives:
-
-You may customize the clang toolchain version via
-
-```python
-kernel_build(toolchain_version=...)
-```
-
-See [documentation for all rules].
+Not customizable in Bazel. Alternatives: use `--user_clang_toolchain` to specify
+a custom clang toolchain.
 
 ## HERMETIC\_TOOLCHAIN
 
@@ -315,41 +330,56 @@ Not used in Bazel.
 
 Reason: Incremental builds are supported by default.
 
+## DEFCONFIG
+
+If this is an actual file below `$KERNEL_DIR/arch/$SRCARCH/configs`, use
+
+```python
+kernel_build(defconfig = ...)
+```
+
+Otherwise, if it is generated by `PRE\_DEFCONFIG\_CMDS`, see
+[`PRE\_DEFCONFIG\_CMDS`](#pre_defconfig_cmds).
+
+See [documentation for all rules].
+
 ## PRE\_DEFCONFIG\_CMDS
 
-Specify in the build config.
-
-Or, remove from the build config, and use `kernel_build_config` and
-`hermetic_genrule`.
-
-In some cases, you may want to use `kernel_build.defconfig_fragments`. However,
-keep in mind that `kernel_build.defconfig_fragments` are applied **after**
-`make defconfig`, unlike `PRE_DEFCONFIG_CMDS`. Double check the resulting
-`.config` file if you are migrating from `PRE_DEFCONFIG_CMDS` to
-`kernel_build.defconfig_fragments` by building the `_config` target, for
-example:
-
-```
-$ tools/bazel build //common:kernel_aarch64_config
-$ find $(realpath bazel-bin) -name .config
+```python
+kernel_build(
+    defconfig = ...
+    pre_defconfig_fragments = ...
+)
 ```
 
-To support `--config=local` builds, `PRE_DEFCONFIG_CMDS` must not write to the
-source tree, including `$ROOT_DIR/$KERNEL_DIR`. See
-[errors.md#defconfig-readonly](errors.md#defconfig-readonly) for details.
+`defconfig` should be set to the base config (e.g.
+`//common:arch/arm64/configs/gki_defconfig`). `pre_defconfig_fragments` should
+be set to the list of fragments you are applying, usually
+[`FRAGMENT_CONFIG`](#fragment_config).
+
+See [documentation for all rules].
+
+## FRAGMENT_CONFIG
+
+This is usually applied at PRE\_DEFCONFIG\_CMDS. If so, use
+
+```python
+kernel_build(pre_defconfig_fragments = ...)
+```
 
 See [documentation for all rules].
 
 ## POST\_DEFCONFIG\_CMDS
 
-Specify in the build config.
+```python
+kernel_build(post_defconfig_fragments = ...)
+```
 
-If the command only contains a single `merge_config.sh` invocation, you may
-also use `kernel_build.defconfig_fragments`. They are applied **after**
-`make defconfig`, just like `POST_DEFCONFIG_CMDS`.
+If your `POST_DEFCONFIG_CMDS` contains `check_defconfig`, you may also set
 
-Or, remove from the build config, and use `kernel_build_config` and
-`hermetic_genrule`.
+```python
+kernel_build(check_defconfig_minimized = True)
+```
 
 See [documentation for all rules].
 
@@ -360,7 +390,7 @@ Not supported.
 Reason: commands are disallowed in general because of unclear dependency.
 
 You may define a `genrule` target with appropriate inputs (possibly from a
-`kernel_build` macro), then add the target to your `copy_to_dist_dir` macro.
+`kernel_build` macro), then add the target to your `pkg_files` macro.
 
 ## LTO
 
@@ -404,7 +434,7 @@ Not used in Bazel.
 Reason: commands are disallowed in general because of unclear dependency.
 
 Alternatives: You may define a `genrule` or `exec` target with appropriate
-inputs, then add the target to your `copy_to_dist_dir` macro.
+inputs, then add the target to your `pkg_files` macro.
 
 See [documentation for `genrule`].
 
@@ -415,7 +445,7 @@ Not used in Bazel.
 Reason: commands are disallowed in general because of unclear dependency.
 
 Alternatives: You may define a `genrule` or `exec` target with appropriate
-inputs, then add the target to your `copy_to_dist_dir` macro.
+inputs, then add the target to your `pkg_files` macro.
 
 See [documentation for `genrule`].
 
@@ -428,38 +458,25 @@ You may skip building headers by leaving them out in the
 
 ## BUILD\_BOOT\_IMG
 
-```python
-kernel_images(build_boot=...)
-```
+Building a device-specific boot image is not supported.
 
-See [documentation for all rules].
+**NOTE**: As an implementation detail, GKI targets invoke `gki_artifacts()`
+to build the boot images.
 
 ## BUILD\_VENDOR\_BOOT\_IMG
 
 ```python
-kernel_images(build_vendor_boot=...)
+vendor_boot_image(...)
 ```
-
-**Note**: In `build.sh`, `BUILD_BOOT_IMG` and `BUILD_VENDOR_BOOT_IMG` are
-confusingly the same flag. `vendor_boot` is only built if either
-`BUILD_BOOT_IMG` or `BUILD_VENDOR_BOOT_IMG` is set, and `SKIP_VENDOR_BOOT`
-is not set.
-
-In Bazel, the flags are rather straightforward. `build_boot` controls the
-`boot` image. `build_vendor_boot` controls the `vendor_boot` image. Setting
-`build_vendor_boot = True` requires `build_boot = True`.
 
 See [documentation for all rules].
 
 ## SKIP\_VENDOR\_BOOT
 
-```python
-kernel_images(build_vendor_boot=...)
-```
+Simply remove the `vendor_boot_image()` from your dependency graph.
 
-See [`BUILD_VENDOR_BOOT_IMG`](#build_vendor_boot_img).
-
-See [documentation for all rules].
+See [Default outputs](https://bazel.build/extending/rules#default_outputs)
+for details.
 
 ## VENDOR\_RAMDISK\_CMDS
 
@@ -468,64 +485,54 @@ Not used in Bazel.
 Reason: Commands are disallowed in general because of unclear dependency.
 
 Alternatives: you may define a `genrule` or `exec` target with appropriate
-inputs, then add the target to your `copy_to_dist_dir` macro.
+inputs, then add the target to your `pkg_files` macro.
 
 ## SKIP\_UNPACKING\_RAMDISK
 
-Specify in the build config.
+```python
+vendor_boot_image(unpack_ramdisk=...)
+```
+
+See [documentation for all rules].
 
 ## AVB\_SIGN\_BOOT\_IMG
 
-```python
-kernel_images(avb_sign_boot_img=...)
-```
+Building a device-specific boot image is not supported.
 
-See [documentation for all rules].
+**NOTE**: As an implementation detail, GKI targets invoke `gki_artifacts()`
+to build the boot images.
 
 ## AVB\_BOOT\_PARTITION\_SIZE
 
-```python
-kernel_images(avb_boot_partition_size=...)
-```
+Building a device-specific boot image is not supported.
 
-Note: It only has effect when [`AVB_SIGN_BOOT_IMG`](#avb_sign_boot_img) is set.
-
-See [documentation for all rules].
+**NOTE**: As an implementation detail, GKI targets invoke `gki_artifacts()`
+to build the boot images.
 
 ## AVB\_BOOT\_KEY
+Building a device-specific boot image is not supported.
 
-```python
-kernel_images(avb_boot_key=...)
-```
-
-Note: It only has effect when [`AVB_SIGN_BOOT_IMG`](#avb_sign_boot_img) is set.
-
-See [documentation for all rules].
+**NOTE**: As an implementation detail, GKI targets invoke `gki_artifacts()`
+to build the boot images.
 
 ## AVB\_BOOT\_ALGORITHM
 
-```python
-kernel_images(avb_boot_algorithm=...)
-```
+Building a device-specific boot image is not supported.
 
-Note: It only has effect when [`AVB_SIGN_BOOT_IMG`](#avb_sign_boot_img) is set.
-
-See [documentation for all rules].
+**NOTE**: As an implementation detail, GKI targets invoke `gki_artifacts()`
+to build the boot images.
 
 ## AVB\_BOOT\_PARTITION\_NAME
 
-```python
-kernel_images(avb_boot_partition_name=...)
-```
+Building a device-specific boot image is not supported.
 
-Note: It only has effect when [`AVB_SIGN_BOOT_IMG`](#avb_sign_boot_img) is set.
-
-See [documentation for all rules].
+**NOTE**: As an implementation detail, GKI targets invoke `gki_artifacts()`
+to build the boot images.
 
 ## BUILD\_INITRAMFS
 
 ```python
-kernel_images(build_initramfs=...)
+initramfs(...)
 ```
 
 See [documentation for all rules].
@@ -533,7 +540,7 @@ See [documentation for all rules].
 ## MODULES\_OPTIONS
 
 ```python
-kernel_images(modules_options=...)
+initramfs(modules_options=...)
 ```
 
 See [documentation for all rules].
@@ -560,7 +567,7 @@ See [documentation for all rules].
 ## VENDOR\_DLKM\_FS\_TYPE
 
 ```python
-kernel_images(vendor_dlkm_fs_type=[ext4, erofs])
+vendor_dlkm_image(fs_type=[ext4, erofs])
 ```
 
 See [documentation for all rules].
@@ -568,7 +575,7 @@ See [documentation for all rules].
 ## VENDOR\_DLKM\_ETC\_FILES
 
 ```python
-kernel_images(vendor_dlkm_etc_files=[...])
+vendor_dlkm_image(etc_files=[...])
 ```
 
 See [documentation for all rules].
@@ -576,7 +583,7 @@ See [documentation for all rules].
 ## VENDOR\_DLKM\_MODULES\_LIST
 
 ```python
-kernel_images(vendor_dlkm_modules_list=...)
+vendor_dlkm_image(modules_list=...)
 ```
 
 See [documentation for all rules].
@@ -584,7 +591,7 @@ See [documentation for all rules].
 ## VENDOR\_DLKM\_MODULES\_BLOCKLIST
 
 ```python
-kernel_images(vendor_dlkm_modules_blocklist=...)
+vendor_dlkm_image(modules_blocklist=...)
 ```
 
 See [documentation for all rules].
@@ -592,7 +599,7 @@ See [documentation for all rules].
 ## VENDOR\_DLKM\_PROPS
 
 ```python
-kernel_images(vendor_dlkm_props=...)
+vendor_dlkm_image(props=...)
 ```
 
 See [documentation for all rules].
@@ -600,7 +607,7 @@ See [documentation for all rules].
 ## SYSTEM\_DLKM\_FS\_TYPE
 
 ```python
-kernel_images(system_dlkm_fs_types=["ext4", "erofs"])
+system_dlkm_image(fs_types=["ext4", "erofs"])
 ```
 
 See [documentation for all rules].
@@ -608,7 +615,7 @@ See [documentation for all rules].
 ## SYSTEM\_DLKM\_MODULES\_LIST
 
 ```python
-kernel_images(system_dlkm_modules_list=...)
+system_dlkm_image(modules_list=...)
 ```
 
 See [documentation for all rules].
@@ -616,7 +623,7 @@ See [documentation for all rules].
 ## SYSTEM\_DLKM\_MODULES\_BLOCKLIST
 
 ```python
-kernel_images(system_dlkm_modules_blocklist=...)
+system_dlkm_image(modules_blocklist=...)
 ```
 
 See [documentation for all rules].
@@ -624,7 +631,7 @@ See [documentation for all rules].
 ## SYSTEM\_DLKM\_PROPS
 
 ```python
-kernel_images(system_dlkm_props=...)
+system_dlkm_image(props=...)
 ```
 
 See [documentation for all rules].
@@ -640,7 +647,7 @@ See [documentation for all rules].
  will be respected.
 
 ```python
-kernel_image(ramdisk_compression="lz4",...)
+initramfs(ramdisk_compression="lz4",...)
 ```
 
 See [documentation for all rules].
@@ -650,7 +657,7 @@ See [documentation for all rules].
 **NOTE**: Use in combination with [`LZ4_RAMDISK`](#lz4_ramdisk).
 
 ```python
-kernel_image(ramdisk_compression_args=...)
+initramfs(ramdisk_compression_args=...)
 ```
 
 See [documentation for all rules].
@@ -713,27 +720,13 @@ See [documentation for implementing Kleaf].
 
 ## GKI\_PREBUILTS\_DIR
 
-```python
-kernel_filegroup()
-```
-
-Mixed builds are supported by
-
-```python
-kernel_build(base_build=...)
-```
-
-You may specify the `kernel_filegroup` target in the `base_build`
-attribute of the `kernel_build` macro invocation.
-
-See [documentation for all rules].
-
-See [documentation for implementing Kleaf].
+See [Setting up DDK workspace](ddk/workspace.md#declare-prebuilts-repository)
+for details on setting up the repository for prebuilts.
 
 ## BUILD\_DTBO\_IMG
 
 ```python
-kernel_images(build_dtbo=...)
+dtbo(...)
 ```
 
 See [documentation for all rules].
@@ -752,7 +745,7 @@ See [documentation for all rules].
 
 ## BUILD\_GKI\_CERTIFICATION\_TOOLS
 
-Add `//build/kernel:gki_certification_tools` to your `copy_to_dist_dir()` macro
+Add `//build/kernel:gki_certification_tools` to your `pkg_files()` macro
 invocation.
 
 See [build/kernel/BUILD.bazel](../../BUILD.bazel).
@@ -760,7 +753,7 @@ See [build/kernel/BUILD.bazel](../../BUILD.bazel).
 ## BUILD\_VENDOR\_KERNEL\_BOOT
 
 ```python
-kernel_images(build_vendor_kernel_boot=...)
+vendor_boot_image(vendor_boot_name = "vendor_kernel_boot")
 ```
 
 See [documentation for all rules].
@@ -768,11 +761,11 @@ See [documentation for all rules].
 ## MKBOOTIMG\_PATH
 
 ```python
-kernel_images(mkbootimg=...)
+vendor_boot_image(mkbootimg=...)
 gki_artifacts(mkbootimg=...)
 ```
 
-See [documentation for all rules] for `kernel_images`.
+See [documentation for all rules] for `vendor_boot_image`.
 
 **NOTE**: `gki_artifacts` is an implementation detail, and it should only be
 invoked by GKI targets.
@@ -840,6 +833,22 @@ kernel_abi(kmi_symbol_list_add_only=...)
 See [documentation for all rules].
 
 See [documentation for ABI monitoring].
+
+## KCFLAGS
+
+```python
+kernel_build(kcflags=[...])
+```
+
+See [kernel_build.kcflags](api_reference/kernel.md#kernel_build-kcflags).
+
+## VENDOR\_BOOTCONFIG
+
+```python
+vendor_boot_image(vendor_bootconfig = [...])
+```
+
+See [vendor_boot_image](api_reference/kernel.md#vendor_boot_image).
 
 [documentation for all rules]: api_reference.md
 

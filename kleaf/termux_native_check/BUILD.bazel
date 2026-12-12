@@ -1,0 +1,2 @@
+load(":check.bzl", "native_host_check")
+native_host_check(name="real_tools")

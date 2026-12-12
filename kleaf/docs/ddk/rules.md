@@ -13,6 +13,7 @@ DDK provides the following rules and macros to define DDK modules.
 A `ddk_headers` target consists of the following:
 
 - A list of header `.h` files, that `ddk_module`s depending on it can use.
+- A list of textual header files, that `ddk_module`s depending on it can use.
 - A list of include directories that `ddk_module`s depending on it
   will add to their include lookup path (corresponding to the `-I` option).
 
@@ -77,6 +78,10 @@ file, via the `kconfig` or `defconfig` attribute, respectively.
 
 See [configuring DDK module](config.md) for details.
 
+### GCOV profiling
+
+To configure GCOV profiling for a `ddk_module` target, see the `gcov` attribute in the [GCOV documentation](../gcov.md#ddk_module).
+
 ## ddk\_submodule
 
 **NOTE**: Using `ddk_submodule` is discouraged because of the unclear module
@@ -104,3 +109,48 @@ One must understand the following caveats before using `ddk_submodule`:
 For up-to-date information about `ddk_module`, its API, examples, and caveats,
 see [documentation for all rules](../api_reference.md) and click on the
 `ddk_submodule` rule.
+
+### Generated files
+
+For `ddk_module` and `ddk_submodule`, you may use generated source and header
+files for `srcs` and `hdrs`. For generated headers, `includes` may be set
+accordingly like non-generated headers.
+
+Example:
+
+```python
+write_file(
+    name = "generated_source",
+    out = "generated.c",
+    content = ["void some_generated_func(void) {}", ""],
+)
+
+write_file(
+    name = "generated_header",
+    out = "includes/fancy/generated.h",
+    content = ["extern void some_generated_func(void);", ""],
+)
+
+ddk_module(
+    name = "fancy_module",
+    kernel_build = "//common:kernel_aarch64",
+    out = "mod.ko",
+    srcs = [
+        "mod_main.c",
+        "generated_source",
+        "generated_header",
+    ],
+    deps = ["//common:all_headers_aarch64"],
+    includes = ["includes"],
+)
+```
+
+Then in `mod_main.c`, you can use
+
+```c
+#include <fancy/generated.h>
+void foo(void) { some_generated_func(); }
+```
+
+See `common-modules/virtual-device/kleaf_test/kleaf_test.bzl`,
+`_ddk_genfiles_test` for a more concrete example.

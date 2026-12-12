@@ -14,27 +14,23 @@
 
 """Utilities for configuring trim_nonlisted_kmi."""
 
+load(":file_selector.bzl", "FileSelectorInfo")
+
 visibility("//build/kernel/kleaf/...")
 
 FORCE_DISABLE_TRIM = "//build/kernel/kleaf/impl:force_disable_trim"
-_FORCE_DISABLE_TRIM_IS_TRUE = "//build/kernel/kleaf/impl:force_disable_trim_is_true"
-_KASAN_IS_TRUE = "//build/kernel/kleaf:kasan_is_true"
-_KCSAN_IS_TRUE = "//build/kernel/kleaf:kcsan_is_true"
 TRIM_NONLISTED_KMI_ATTR_NAME = "trim_nonlisted_kmi"
-
-def _selected_attr(attr_val):
-    return select({
-        _FORCE_DISABLE_TRIM_IS_TRUE: False,
-        _KASAN_IS_TRUE: False,
-        _KCSAN_IS_TRUE: False,
-        "//conditions:default": attr_val,
-    })
 
 def _trim_nonlisted_kmi_get_value(ctx):
     """Returns the value of the real `trim_nonlisted_kmi` configuration."""
-    return getattr(ctx.attr, TRIM_NONLISTED_KMI_ATTR_NAME)
+    return getattr(ctx.attr, TRIM_NONLISTED_KMI_ATTR_NAME)[FileSelectorInfo].value
+
+def _attrs():
+    return {TRIM_NONLISTED_KMI_ATTR_NAME: attr.label(
+        providers = [FileSelectorInfo],
+    )}
 
 trim_nonlisted_kmi_utils = struct(
     get_value = _trim_nonlisted_kmi_get_value,
-    selected_attr = _selected_attr,
+    attrs = _attrs,
 )

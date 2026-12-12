@@ -25,6 +25,10 @@ or wrapping the target with an `android_filegroup` rule. See
 [build/kernel/kleaf/tests/cc_testing/BUILD.bazel](../tests/cc_testing/BUILD.bazel)
 for examples.
 
+If `--config=musl_platform` is set, and the binary is for the execution platform
+("host binaries"), the binary links against musl libc. See [musl.md](musl.md)
+for details.
+
 ## kernel\_* rules
 
 Kleaf uses Bazel's toolchain resolution to determine the C toolchain
@@ -50,8 +54,6 @@ A hermetic toolchain is registered with the type `hermetic_toolchain.type`
 All rules provided by Kleaf, including `hermetic_genrule` and `hermetic_exec`,
 uses this registered toolchain.
 
-If `--incompatible_disable_hermetic_tools_info` is set,
-`//build/kernel:hermetic-tools` no longer provides `HermeticToolsInfo`. Any
-custom rules that uses `HermeticToolsInfo` from `//build/kernel:hermetic-tools`
-directly should find the hermetic toolchain from toolchain resolution.
-For details, see [Hermeticity: custom rules](hermeticity.md#custom-rules).
+Any custom rules that needs the hermetic toolchain should find it from toolchain
+resolution. For details, see
+[Hermeticity: custom rules](hermeticity.md#custom-rules).

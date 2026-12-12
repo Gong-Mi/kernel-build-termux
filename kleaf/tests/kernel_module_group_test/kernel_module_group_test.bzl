@@ -18,10 +18,10 @@ load("@bazel_skylib//lib:sets.bzl", "sets")
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
 load(
     "//build/kernel/kleaf/impl:common_providers.bzl",
+    "DdkHeadersInfo",
     "KernelModuleInfo",
     "KernelModuleSetupInfo",
 )
-load("//build/kernel/kleaf/impl:ddk/ddk_headers.bzl", "DdkHeadersInfo")
 load("//build/kernel/kleaf/impl:ddk/ddk_module.bzl", "ddk_module")
 load("//build/kernel/kleaf/impl:kernel_build.bzl", "kernel_build")
 load("//build/kernel/kleaf/impl:kernel_module_group.bzl", "kernel_module_group")
@@ -76,7 +76,7 @@ def _kernel_module_group_test_impl(ctx):
 
         # check that DdkHeadersInfo is merged
         _check_info_field_depset_merged(env, target, src, DdkHeadersInfo, "files")
-        _check_info_field_depset_merged(env, target, src, DdkHeadersInfo, "includes")
+        _check_info_field_depset_merged(env, target, src, DdkHeadersInfo, "include_infos")
 
         # check that KernelModuleInfo is merged
         _check_info_field_depset_merged(env, target, src, KernelModuleInfo, "modules_staging_dws_depset")
@@ -133,14 +133,12 @@ def kernel_module_group_test(name):
     # Test setup
     kernel_build(
         name = name + "_build_a",
-        build_config = "build.config.fake",
         outs = [],
         tags = ["manual"],
     )
 
     kernel_build(
         name = name + "_build_b",
-        build_config = "build.config.fake",
         outs = [],
         tags = ["manual"],
     )
@@ -185,6 +183,12 @@ def kernel_module_group_test(name):
         ],
     )
     tests.append(name + "_two")
+
+    _good_test(
+        name = name + "_no_srcs",
+        srcs = [],
+    )
+    tests.append(name + "_no_srcs")
 
     _bad_test(
         name = name + "_bad",

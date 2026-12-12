@@ -41,3 +41,11 @@ fscrypt_ioctl_add_key	ext4 or f2fs cannot be a module
 fscrypt_ioctl_set_policy	ext4 or f2fs cannot be a module
 fsverity_ioctl_enable	ext4 or f2fs cannot be a module
 fsverity_ioctl_measure	ext4 or f2fs cannot be a module
+
+# Vendor modules are not allowed to replace Binder
+unload_binder	Partners may not replace Binder
+
+# These symbols are only exported for WrapFD's KUnit tests; no other driver
+# should use them.
+create_wrapfd	This function is only for KUnit tests; wrapfds are created in userspace
+empty_wrapfd	This function is only for KUnit tests; wrapfds are created in userspace

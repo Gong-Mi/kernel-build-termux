@@ -5,14 +5,14 @@
 ### Build kernel and ABI artifacts
 
 ```shell
-$ tools/bazel run //common:kernel_aarch64_abi_dist -- --dist_dir=out/dist
+$ tools/bazel run //common:kernel_aarch64_abi_dist -- --destdir=out/dist
 ```
 
 This compares the current ABI (`abi_definition_stg` of `//common:kernel_aarch64`,
 which is `common/android/abi_gki_aarch64.stg`) and the freshly-generated ABI
 from the built kernel image and modules, and generates a diff report. This also
 builds all ABI-related artifacts for distribution, and copies them to
-`out/dist` (or `out_abi/kernel_aarch64/dist` if `--dist_dir` is not specified).
+`out/dist` (or `out_abi/kernel_aarch64/dist` if `--destdir` is not specified).
 The exit code reflects whether an ABI change is detected in the
 comparison, just like `build_abi.sh`.
 
@@ -25,24 +25,6 @@ $ tools/bazel run //common:kernel_aarch64_abi_update_symbol_list
 This updates `kmi_symbol_list` of `//common:kernel_aarch64`, which is
 `common/android/abi_gki_aarch64`.
 
-### Update the protected exports list {#update-protected-exports}
-
-Similar to [updating the KMI symbol list for GKI](abi.md#update-symbol-list),
-you may update the `protected_exports_list` defined previously with the
-following.
-
-```shell
-$ tools/bazel run //path/to/package:{name}_abi_update_protected_exports
-```
-
-In the above example for kernel\_aarch64, the command is
-
-```shell
-$ tools/bazel run //common:kernel_aarch64_abi_update_protected_exports
-```
-
-This updates `common/android/abi_gki_protected_exports`.
-
 ### Extracting the ABI
 
 ```shell
@@ -51,8 +33,7 @@ $ tools/bazel build //common:kernel_aarch64_abi_dump
 
 ### Update the ABI definition {#update-abi}
 
-**Note**: You must [update the symbol list](#update-symbol-list) and
-[update the protected exports list](#update-protected-exports) before
+**Note**: You must [update the symbol list](#update-symbol-list) before
 updating the ABI definition. The Bazel command below does not also update
 the source symbol list, unlike the `build_abi.sh` command.
 
@@ -77,13 +58,28 @@ of `//common:kernel_aarch64`, which is `common/android/abi_gki_aarch64.stg`. The
 exit code reflects whether an ABI change is detected in the comparison, just
 like `build_abi.sh --update`.
 
-Running the script with `--commit` creates a git commit with
-pre-filled message. For example:
+Running the script with `--print_git_commands` prints git commands you
+may run to create a commit with pre-filled message. For example:
 
 ```shell
-# -- is needed before --commit to pass the argument to the script.
-$ tools/bazel run //common:kernel_aarch64_abi_update -- --commit
+# -- is needed before --print_git_commands to pass the argument to the script.
+$ tools/bazel run //common:kernel_aarch64_abi_update -- --print_git_commands
 ```
+
+Example output:
+
+```
+$ tools/bazel run //common:kernel_aarch64_abi_update -- --print_git_commands
+[...]
+INFO: Running command line: bazel-bin/common/kernel_aarch64_abi_update.sh --print_git_commands
+  git -C /path/to/common/android commit \
+    -F /path/to/bazel-out/k8-fastbuild/bin/common/kernel_aarch64_abi_diff/git_message.txt \
+    --signoff --edit -- abi_gki_aarch64.stg
+```
+
+**NOTE**: The printed command (especially the path to git_message.txt) may
+occasionally change. Always run with `--print_git_commands` to get the current
+command for your source tree.
 
 The command brings up your pre-configured text editor for git to edit the
 commit message. You may edit the subject line, add additional message, and add

@@ -14,7 +14,7 @@
 
 """Rules for ABI extraction."""
 
-load(":abi/abi_transitions.bzl", "with_vmlinux_transition")
+load(":abi/abi_transitions.bzl", "abi_common_attrs", "with_vmlinux_transition")
 load(
     ":common_providers.bzl",
     "KernelBuildAbiInfo",
@@ -89,7 +89,7 @@ def _abi_dump_full_stg(ctx):
         )
 
     command = hermetic_tools.setup + """
-        {stg} --output {full_abi_out_file} --elf {vmlinux} {all_modules}
+        {stg} --files '*.h' --output {full_abi_out_file} --elf {vmlinux} {all_modules}
     """.format(
         stg = ctx.file._stg.path,
         full_abi_out_file = full_abi_out_file.path,
@@ -103,7 +103,7 @@ def _abi_dump_full_stg(ctx):
         tools = hermetic_tools.deps,
         command = command,
         mnemonic = "AbiDumpFullStg",
-        progress_message = "[stg] Extracting ABI {}".format(ctx.label),
+        progress_message = "[stg] Extracting ABI %{label}",
     )
     return full_abi_out_file
 
@@ -142,7 +142,7 @@ def _abi_dump_filtered_stg(ctx, full_abi_out_file):
         tools = hermetic_tools.deps,
         command = command,
         mnemonic = "AbiDumpFilteredStg",
-        progress_message = "[stg] Filtering ABI dump {}".format(ctx.label),
+        progress_message = "[stg] Filtering ABI dump %{label}",
     )
     return abi_out_file
 
@@ -157,12 +157,12 @@ abi_dump = rule(
             default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
         ),
         "_stg": attr.label(
-            default = "//prebuilts/kernel-build-tools:linux-x86/bin/stg",
+            default = "//build/kernel/kleaf/impl:stg",
             allow_single_file = True,
             cfg = "exec",
             executable = True,
         ),
-    },
+    } | abi_common_attrs(),
     cfg = with_vmlinux_transition,
     toolchains = [hermetic_toolchain.type],
 )

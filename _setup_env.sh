@@ -12,18 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# This is an implementation detail of build.sh and friends. Do not source
-# directly as it will spoil your shell and make build.sh unusable. You have
-# been warned! If you have a good reason to source the result of this file into
-# a shell, please let kernel-team@android.com know and we are happy to help
-# with your use case.
+# This is an implementation detail of Kleaf. Do not source directly as it will
+# spoil your shell. You have been warned! If you have a good reason to source
+# the result of this file into a shell, please let kernel-team@android.com know
+# and we will be happy to help with your use case.
 
 [ -n "$_SETUP_ENV_SH_INCLUDED" ] && return || export _SETUP_ENV_SH_INCLUDED=1
 
 # TODO: Use a $(gettop) style method.
 export ROOT_DIR=$(readlink -f $PWD)
 
-export BUILD_CONFIG=${BUILD_CONFIG:-build.config}
+if [ "$KLEAF_INTERNAL_NO_BUILD_CONFIG" != "1" ]; then
+    export BUILD_CONFIG=${BUILD_CONFIG:-build.config}
+fi
 
 # Helper function to let build.config files add command to PRE_DEFCONFIG_CMDS, EXTRA_CMDS, etc.
 # Usage: append_cmd PRE_DEFCONFIG_CMDS 'the_cmd'
@@ -37,8 +38,11 @@ function append_cmd() {
 export -f append_cmd
 
 export KERNEL_DIR
+if [ -n "${KLEAF_INTERNAL_PREFERRED_KERNEL_DIR}" ]; then
+  KERNEL_DIR="${KLEAF_INTERNAL_PREFERRED_KERNEL_DIR}"
+fi
 # for case that KERNEL_DIR is not specified in environment
-if [ -z "${KERNEL_DIR}" ]; then
+if [ -z "${KERNEL_DIR}" ] && [ -n "${BUILD_CONFIG}" ]; then
     # for the case that KERNEL_DIR is not specified in the BUILD_CONFIG file
     # use the directory of the build config file as KERNEL_DIR
     # for the case that KERNEL_DIR is specified in the BUILD_CONFIG file,
@@ -51,13 +55,36 @@ if [ -z "${KERNEL_DIR}" ]; then
     build_config_dir=${build_config_dir##${real_root_dir}}
     KERNEL_DIR="${build_config_dir}"
 fi
+if [ -z "${KERNEL_DIR}" ]; then
+  echo "ERROR: If kernel_build.build_config is not provided, kernel_build.makefile must be set." >&2
+  exit 1
+fi
 
 set -a
-. ${ROOT_DIR}/${BUILD_CONFIG}
+if [ -n "${BUILD_CONFIG}" ]; then
+  . ${ROOT_DIR}/${BUILD_CONFIG}
+fi
 for fragment in ${BUILD_CONFIG_FRAGMENTS}; do
   . ${ROOT_DIR}/${fragment}
 done
 set +a
+
+if [ -n "${KLEAF_INTERNAL_PREFERRED_KERNEL_DIR}" ]; then
+  if [ "${KERNEL_DIR}" != "${KLEAF_INTERNAL_PREFERRED_KERNEL_DIR}" ]; then
+    # If kernel_build.makefile is set and inconsistent with the value in build config, print a error.
+    echo "ERROR: kernel_build.makefile is set to be below ${KLEAF_INTERNAL_PREFERRED_KERNEL_DIR}," >&2
+    echo "  But it is not the same as KERNEL_DIR=${KERNEL_DIR}." >&2
+    echo "  Please delete KERNEL_DIR=${KERNEL_DIR} from ${BUILD_CONFIG}." >&2
+    exit 1
+  fi
+  unset KLEAF_INTERNAL_PREFERRED_KERNEL_DIR
+else
+  # If kernel_build.makefile is not set, print a warning
+  echo "WARNING: kernel_build.makefile is not set, and KERNEL_DIR=${KERNEL_DIR}. " >&2
+  echo "  To suppress this warning, set:" >&2
+  echo '    kernel_build(makefile = "//'"${KERNEL_DIR}"':Makefile")' >&2
+  echo "  and delete KERNEL_DIR from build config if it is set explicitly." >&2
+fi
 
 # For incremental kernel development, it is beneficial to trade certain
 # optimizations for faster builds.
@@ -97,12 +124,10 @@ export KBUILD_BUILD_TIMESTAMP="$(date -d @${SOURCE_DATE_EPOCH})"
 export KBUILD_BUILD_HOST=build-host
 export KBUILD_BUILD_USER=build-user
 export KBUILD_BUILD_VERSION=1
+export KBUILD_GENDWARFKSYMS_STABLE=1
 
-# List of prebuilt directories shell variables to incorporate into PATH
-prebuilts_paths=(
-LINUX_GCC_CROSS_COMPILE_PREBUILTS_BIN
-LINUX_GCC_CROSS_COMPILE_ARM32_PREBUILTS_BIN
-LINUX_GCC_CROSS_COMPILE_COMPAT_PREBUILTS_BIN
+# List of dreprecated prebuilt directories that should not be used anywhere.
+deprecated_prebuilts_paths=(
 CLANG_PREBUILT_BIN
 CLANGTOOLS_PREBUILT_BIN
 RUST_PREBUILT_BIN
@@ -110,82 +135,26 @@ LZ4_PREBUILTS_BIN
 DTC_PREBUILTS_BIN
 LIBUFDT_PREBUILTS_BIN
 BUILDTOOLS_PREBUILT_BIN
-KLEAF_INTERNAL_BUILDTOOLS_PREBUILT_BIN
 )
 
-# Have host compiler use LLD and compiler-rt.
-LLD_COMPILER_RT="-fuse-ld=lld --rtlib=compiler-rt"
-if [[ -n "${NDK_TRIPLE}" ]]; then
-  NDK_DIR=${ROOT_DIR}/prebuilts/ndk-r23
-  if [[ ! -d "${NDK_DIR}" ]]; then
-    # Kleaf/Bazel will checkout the ndk to a different directory than
-    # build.sh.
-    NDK_DIR=${ROOT_DIR}/external/prebuilt_ndk
-    if [[ ! -d "${NDK_DIR}" ]]; then
-      echo "ERROR: NDK_TRIPLE set, but unable to find prebuilts/ndk." 1>&2
-      echo "Did you forget to checkout prebuilts/ndk?" 1>&2
-      exit 1
-    fi
-  fi
-  USERCFLAGS="--target=${NDK_TRIPLE} "
-  USERCFLAGS+="--sysroot=${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/sysroot "
-  # Some kernel headers trigger -Wunused-function for unused static functions
-  # with clang; GCC does not warn about unused static inline functions. The
-  # kernel sets __attribute__((maybe_unused)) on such functions when W=1 is
-  # not set.
-  USERCFLAGS+="-Wno-unused-function "
-  # To help debug these flags, consider commenting back in the following, and
-  # add `echo $@ > /tmp/log.txt` and `2>>/tmp/log.txt` to the invocation of $@
-  # in scripts/cc-can-link.sh.
-  #USERCFLAGS+=" -Wl,--verbose -v"
-  # We need to set -fuse-ld=lld for Android's build env since AOSP LLVM's
-  # clang is not configured to use LLD by default, and BFD has been
-  # intentionally removed. This way CC_CAN_LINK can properly link the test in
-  # scripts/cc-can-link.sh.
-  USERLDFLAGS="${LLD_COMPILER_RT} "
-  USERLDFLAGS+="--target=${NDK_TRIPLE} "
-else
-  USERCFLAGS="--sysroot=/dev/null"
-fi
-export USERCFLAGS USERLDFLAGS
+# List of prebuilt directories shell variables to incorporate into PATH
+# TODO(b/164420327): Remove these once uboot usage are cleaned up.
+prebuilts_paths=(
+LINUX_GCC_CROSS_COMPILE_PREBUILTS_BIN
+LINUX_GCC_CROSS_COMPILE_ARM32_PREBUILTS_BIN
+LINUX_GCC_CROSS_COMPILE_COMPAT_PREBUILTS_BIN
+)
+prebuilts_paths+=("${deprecated_prebuilts_paths[@]}")
 
 unset LD_LIBRARY_PATH
 
-if [ "${HERMETIC_TOOLCHAIN:-0}" -eq 1 ]; then
-  HOST_TOOLS=${OUT_DIR}/host_tools
-  rm -rf ${HOST_TOOLS}
-  mkdir -p ${HOST_TOOLS}
-  for tool in \
-      bash \
-      git \
-      perl \
-      rsync \
-      sh \
-      ${ADDITIONAL_HOST_TOOLS}
-  do
-      ln -sf $(which $tool) ${HOST_TOOLS}
-  done
-  PATH=${HOST_TOOLS}
-
-  # use relative paths for file name references in the binaries
-  # (e.g. debug info)
-  export KCPPFLAGS="-ffile-prefix-map=${ROOT_DIR}/${KERNEL_DIR}/= -ffile-prefix-map=${ROOT_DIR}/="
-
-  # set the common sysroot
-  sysroot_flags+="--sysroot=${ROOT_DIR}/build/kernel/build-tools/sysroot "
-
-  # add openssl (via boringssl) and other prebuilts into the lookup path
-  cflags+="-I${ROOT_DIR}/prebuilts/kernel-build-tools/linux-x86/include "
-
-  # add openssl and further prebuilt libraries into the lookup path
-  ldflags+="-L ${ROOT_DIR}/prebuilts/kernel-build-tools/linux-x86/lib64 "
-  ldflags+=${LLD_COMPILER_RT}
-  export LD_LIBRARY_PATH="${ROOT_DIR}/prebuilts/kernel-build-tools/linux-x86/lib64"
-
-  export HOSTCFLAGS="$sysroot_flags $cflags"
-  export HOSTLDFLAGS="$sysroot_flags $ldflags"
-
-fi
+for prebuilt_bin in "${deprecated_prebuilts_paths[@]}"; do
+    prebuilt_bin_value=\${${prebuilt_bin}}
+    eval prebuilt_bin_value="${prebuilt_bin_value}"
+    if [ -n "${prebuilt_bin_value}" ]; then
+        echo "WARNING: ${prebuilt_bin} should not be set (value: ${prebuilt_bin_value}). This will be an error in the future." >&2
+    fi
+done
 
 for prebuilt_bin in "${prebuilts_paths[@]}"; do
     prebuilt_bin=\${${prebuilt_bin}}
@@ -280,22 +249,29 @@ else
   RAMDISK_EXT="lz4"
 fi
 
-# verifies that defconfig matches the DEFCONFIG
-function check_defconfig() {
+# Checks .config against the result of savedefconfig.
+# $1: source defconfig file
+function kleaf_internal_check_defconfig_minimized() {
+    local source_config="$1"
+
     (cd ${OUT_DIR} && \
      make ${TOOL_ARGS} O=${OUT_DIR} savedefconfig)
-    [ "$ARCH" = "x86_64" -o "$ARCH" = "i386" ] && local ARCH=x86
     RES=0
-    if [[ -f ${KERNEL_DIR}/arch/${ARCH}/configs/${DEFCONFIG} ]]; then
-      diff -u ${KERNEL_DIR}/arch/${ARCH}/configs/${DEFCONFIG} ${OUT_DIR}/defconfig >&2 ||
-        RES=$?
-    else
-      diff -u ${OUT_DIR}/arch/${ARCH}/configs/${DEFCONFIG} ${OUT_DIR}/defconfig >&2 ||
-        RES=$?
-    fi
+    diff -u "${source_config}" ${OUT_DIR}/defconfig >&2 || RES=$?
     if [ ${RES} -ne 0 ]; then
-        echo ERROR: savedefconfig does not match ${KERNEL_DIR}/arch/${ARCH}/configs/${DEFCONFIG} >&2
+        echo ERROR: savedefconfig does not match "${source_config}" >&2
     fi
     return ${RES}
+}
+export -f kleaf_internal_check_defconfig_minimized
+
+# verifies that defconfig matches the DEFCONFIG
+function check_defconfig() {
+    [ "$ARCH" = "x86_64" -o "$ARCH" = "i386" ] && local ARCH=x86
+    if [[ -f "${KERNEL_DIR}/arch/${ARCH}/configs/${DEFCONFIG}" ]]; then
+        kleaf_internal_check_defconfig_minimized "${KERNEL_DIR}/arch/${ARCH}/configs/${DEFCONFIG}"
+    else
+        kleaf_internal_check_defconfig_minimized "${OUT_DIR}/arch/${ARCH}/configs/${DEFCONFIG}"
+    fi
 }
 export -f check_defconfig
