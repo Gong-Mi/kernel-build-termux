@@ -3,7 +3,7 @@
 # Usage: build/kernel/kleaf/termux/bazel.sh {query|build|cquery|aquery|run|cc} [target] [flags]
 set -euo pipefail
 
-ROOT=$(cd -- "$(dirname -- "$0")/../../.." && pwd)
+ROOT=$(cd -- "$(dirname -- "$0")/../../../.." && pwd)
 P=${PREFIX:-/data/data/com.termux/files/usr}
 NDK=${ANDROID_NDK_HOME:-"$P/opt/android-ndk"}
 T="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
